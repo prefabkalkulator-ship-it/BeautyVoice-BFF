@@ -59,9 +59,14 @@ export class CallOrchestrator {
   // Call Duration Watchdog & Cost Protection
   private callDurationWarningSent: boolean = false;
   private isMaxDurationClosing: boolean = false;
-  private readonly MAX_CALL_DURATION_MS_STANDARD: number = 600000; // 10 minut (DEMO, Gość, VIP)
+  private maxDurationFallbackTimeout: NodeJS.Timeout | null = null;
+  private readonly MAX_CALL_DURATION_MS_DEMO_CALLBACK: number = 300000; // 5 minut (limit czasu połączenia callback DEMO)
+  private readonly CALL_DURATION_WARNING_MS_DEMO_CALLBACK: number = 255000; // 4 min 15 s
+  private readonly MAX_CALL_DURATION_MS_STANDARD: number = 600000; // 10 minut (DEMO przychodzące, Gość, VIP)
   private readonly MAX_CALL_DURATION_MS_OWNER: number = 900000; // 15 minut (Właściciel)
   private readonly CALL_DURATION_WARNING_MS: number = 480000; // 8 minut
+  private isLiveCallback: boolean = false;
+  private customMaxDurationMs: number | null = null;
   
   private voiceName: string = "Kore";
   private businessProfile: string = "solo";
@@ -142,6 +147,10 @@ export class CallOrchestrator {
             this.outboundTaskId = outboundTaskId || null;
             this.callerPhone = data.start.customParameters?.callerPhone || "";
             const tenantIdParam = data.start.customParameters?.tenantId;
+            const maxDurationSecParam = Number(data.start.customParameters?.maxDurationSeconds);
+            if (Number.isFinite(maxDurationSecParam) && maxDurationSecParam >= 30) {
+              this.customMaxDurationMs = Math.round(maxDurationSecParam * 1000);
+            }
 
             // --- SZYBKA ŚCIEŻKA: tylko tenant lookup (1-2 zapytania), potem natychmiast initAsync ---
             let tenant = null;
@@ -156,6 +165,12 @@ export class CallOrchestrator {
                   const payload = (typeof task.payload === 'object' && task.payload !== null) ? task.payload as any : {};
                   if (payload.appointmentId) {
                     this.outboundAppointmentId = payload.appointmentId;
+                  }
+                  if (payload.type === 'live_callback_30s') {
+                    this.isLiveCallback = true;
+                  }
+                  if (!this.customMaxDurationMs && typeof payload.maxDurationSeconds === 'number' && payload.maxDurationSeconds >= 30) {
+                    this.customMaxDurationMs = Math.round(payload.maxDurationSeconds * 1000);
                   }
                 }
               } catch (err) {}
@@ -205,7 +220,17 @@ export class CallOrchestrator {
         clearTimeout(this.hangupTimeout);
         this.hangupTimeout = null;
       }
+      if (this.maxDurationFallbackTimeout) {
+        clearTimeout(this.maxDurationFallbackTimeout);
+        this.maxDurationFallbackTimeout = null;
+      }
       if (this.geminiClient) this.geminiClient.close();
+      if (this.isLiveCallback && this.outboundTaskId) {
+        await prisma.outboundQueue.updateMany({
+          where: { id: this.outboundTaskId, status: 'in_progress' },
+          data: { status: 'done', processedAt: new Date() }
+        }).catch(e => console.warn('[CallOrchestrator] Błąd zamykania zadania live_callback_30s:', e));
+      }
       if (this.callStartTime && this.tenantId) {
         const durationMs = Date.now() - this.callStartTime;
         const minutes = Math.ceil(durationMs / 60000);
@@ -539,26 +564,43 @@ export class CallOrchestrator {
     if (this.callStartTime > 0) {
       const callDuration = now - this.callStartTime;
       const isOwner = this.callerRole === 'OWNER';
-      const maxDuration = isOwner ? this.MAX_CALL_DURATION_MS_OWNER : this.MAX_CALL_DURATION_MS_STANDARD;
-      const warningThreshold = isOwner ? 720000 : this.CALL_DURATION_WARNING_MS; // 12 min dla Właściciela, 8 min dla pozostałych
+      const isDemoCallback = this.isLiveCallback && (this.tenantName === 'DEMO' || this.businessProfile === 'demo');
+
+      let maxDuration = isOwner ? this.MAX_CALL_DURATION_MS_OWNER : this.MAX_CALL_DURATION_MS_STANDARD;
+      let warningThreshold = isOwner ? 720000 : this.CALL_DURATION_WARNING_MS; // 12 min dla Właściciela, 8 min dla pozostałych
+
+      if (this.customMaxDurationMs && this.customMaxDurationMs < maxDuration) {
+        maxDuration = this.customMaxDurationMs;
+        warningThreshold = Math.max(30000, maxDuration - 45000);
+      } else if (isDemoCallback) {
+        maxDuration = this.MAX_CALL_DURATION_MS_DEMO_CALLBACK; // 5 minut
+        warningThreshold = this.CALL_DURATION_WARNING_MS_DEMO_CALLBACK; // 4 min 15 s
+      }
+
+      // Dla limitu <= 5 min (callback DEMO) rozpoczynamy pożegnanie 12s przed twardym limitem,
+      // aby asystent zdążył się kulturalnie pożegnać zanim zadziała twarde rozłączenie po 5 minutach (Twilio timeLimit=300s).
+      const gracefulClosingThreshold = (isDemoCallback || (this.customMaxDurationMs !== null && this.customMaxDurationMs <= 300000))
+        ? Math.max(30000, maxDuration - 12000)
+        : maxDuration;
+      const maxMinutesLabel = Math.max(1, Math.round(maxDuration / 60000));
 
       if (callDuration >= warningThreshold && !this.callDurationWarningSent) {
         this.callDurationWarningSent = true;
-        console.log(`⏱️ [Call Duration Watchdog] Minęło ${Math.round(callDuration / 1000)}s połączenia. Wstrzykuję ciche ostrzeżenie o limicie.`);
+        console.log(`⏱️ [Call Duration Watchdog] Minęło ${Math.round(callDuration / 1000)}s połączenia (limit: ${Math.round(maxDuration / 1000)}s). Wstrzykuję ciche ostrzeżenie o limicie.`);
         if (this.geminiClient && this.geminiClient.isLive()) {
-          this.geminiClient.sendInputText("[SYSTEM NOTIFICATION: Zbliża się limit czasu połączenia (8 minut). Dokończ aktualny wątek, sprawnie podsumuj ustalenia i doprowadź rozmowę do kulturalnego zakończenia.]");
+          this.geminiClient.sendInputText(`[SYSTEM NOTIFICATION: Zbliża się ${maxMinutesLabel}-minutowy limit czasu połączenia. Dokończ aktualny wątek, sprawnie podsumuj ustalenia i doprowadź rozmowę do kulturalnego zakończenia.]`);
         }
       }
 
-      if (callDuration >= maxDuration && !this.isMaxDurationClosing && !this.isTerminating) {
+      if (callDuration >= gracefulClosingThreshold && !this.isMaxDurationClosing && !this.isTerminating) {
         this.isMaxDurationClosing = true;
-        console.log(`⏱️ [Call Duration Watchdog] Osiągnięto limit czasu trwania połączenia (${Math.round(callDuration / 1000)}s). Wymuszam zakończenie rozmowy.`);
+        console.log(`⏱️ [Call Duration Watchdog] Osiągnięto limit czasu trwania połączenia (${Math.round(callDuration / 1000)}s / ${Math.round(maxDuration / 1000)}s). Wymuszam zakończenie rozmowy.`);
         if (this.geminiClient && this.geminiClient.isLive()) {
-          this.geminiClient.sendSystemPromptTurn("[SYSTEM NOTIFICATION: Osiągnięto maksymalny limit czasu połączenia. Powiedz uprzejmie: 'Zbliża się limit czasu naszego połączenia. Dziękuję za rozmowę, wszystkie dotychczasowe ustalenia zostały zapisane. Do usłyszenia!' i natychmiast wywołaj narzędzie endCall.]");
+          this.geminiClient.sendSystemPromptTurn(`[SYSTEM NOTIFICATION: Osiągnięto maksymalny ${maxMinutesLabel}-minutowy limit czasu połączenia. Powiedz uprzejmie: 'Zbliża się limit czasu naszego połączenia. Dziękuję za rozmowę, wszystkie dotychczasowe ustalenia zostały zapisane. Do usłyszenia!' i natychmiast wywołaj narzędzie endCall.]`);
         }
-        setTimeout(() => {
+        this.maxDurationFallbackTimeout = setTimeout(() => {
           if (!this.isTerminatedAudio && this.twilioWs.readyState === WebSocket.OPEN) {
-            console.log(`⏱️ [Call Duration Watchdog] Fallback timeout: zamykam połączenie.`);
+            console.log(`⏱️ [Call Duration Watchdog] Fallback timeout: zamykam połączenie po osiągnięciu limitu.`);
             this.terminateTwilioCall();
           }
         }, 12000);
@@ -729,6 +771,12 @@ export class CallOrchestrator {
           this.isAwaitingUserAfterAction = false;
         }
       },
+      onClose: (code, reason) => {
+        if (!this.isTerminating && !this.isTerminatedAudio && !this.transferAttempted && code !== 1000 && this.twilioWs.readyState === WebSocket.OPEN) {
+          console.warn(`🔌 [CallOrchestrator] Gemini zamknęło sesję awaryjnie (kod: ${code}, powód: ${reason}). Natychmiast rozłączam połączenie Twilio.`);
+          this.terminateTwilioCall();
+        }
+      },
       voiceName: this.voiceName,
       businessProfile: this.businessProfile,
       bookingMode: this.bookingMode,
@@ -816,11 +864,11 @@ export class CallOrchestrator {
                      this.outboundAppointmentId = payload.appointmentId;
                    }
                    if (payload.type === 'live_callback_30s') {
+                     this.isLiveCallback = true;
                      const assistantBrand = (this.tenantName === 'DEMO' || this.businessProfile === 'demo')
                        ? 'platformy EVA'
                        : (this.companyName || this.tenantName || 'naszej firmy');
                      contextText = `UWAGA: To jest natychmiastowe połączenie zwrotne (Live Callback w 30 sekund) zamówione przez klienta (${payload.name || task.targetPhone}) na stronie internetowej! Klient właśnie odebrał telefon. Numer klienta: ${task.targetPhone}. MUSISZ NATYCHMIAST PRZEMÓWIĆ JAKO PIERWSZA, zanim rozmówca cokolwiek powie! Powiedz przyjaźnie i naturalnie dokładnie jedno zdanie powitalne: "${timeGreeting}! Dziękuję za zamówienie szybkiego kontaktu na naszej stronie. Z tej strony wirtualna asystentka ${assistantBrand}. W czym mogę dzisiaj pomóc?". Powitanie wypowiedz po polsku, bez dwujęzyczności. Prowadź płynną rozmowę po polsku (z obsługą języka angielskiego na wyraźną prośbę).`;
-                     await prisma.outboundQueue.update({ where: { id: task.id }, data: { status: 'done', processedAt: new Date() } });
                    } else {
                      const isMaleVoice = ['Puck', 'Charon', 'Fenrir', 'Orus'].includes(this.voiceName) || (typeof this.voiceName === 'string' && this.voiceName.toLowerCase().includes('male'));
                      const assistantTitleInstrumental = isMaleVoice ? 'wirtualnym asystentem' : 'wirtualną asystentką';
@@ -1072,6 +1120,10 @@ NAJPIERW wypowiedz dokładnie pierwsze zdanie otwierające: "${openingSentence}"
     if (this.hangupTimeout) {
       clearTimeout(this.hangupTimeout);
       this.hangupTimeout = null;
+    }
+    if (this.maxDurationFallbackTimeout) {
+      clearTimeout(this.maxDurationFallbackTimeout);
+      this.maxDurationFallbackTimeout = null;
     }
     if (this.silenceWatchdogInterval) {
       clearInterval(this.silenceWatchdogInterval);

@@ -112,12 +112,19 @@ import { instagramService } from './services/instagram/InstagramService';
 
 setInterval(processOutboundQueue, 60000); // Co 1 minutę sprawdzamy kolejkę Outbound
 setInterval(runDailyCron, 15 * 60 * 1000); // Co 15 minut sprawdzamy harmonogram briefingu i subskrypcji
-setInterval(() => {
-  if (process.env.INSTAGRAM_ACCESS_TOKEN) {
-    instagramService.syncAndRespond({ dryRun: false, maxCommentReplies: 5, processDms: true }).catch((err) => {
-      console.error('[Instagram Cron] Błąd synchronizacji:', err.message);
-    });
-  }
-}, 5 * 60 * 1000); // Co 5 minut sprawdzamy nowe komentarze i wiadomości DM na Instagramie
+
+if (process.env.INSTAGRAM_AUTO_SYNC === 'true' && process.env.INSTAGRAM_ACCESS_TOKEN) {
+  setInterval(() => {
+    if (!instagramService.isAutoSyncBlocked()) {
+      instagramService
+        .syncAndRespond({ dryRun: false, maxCommentReplies: 5, processDms: true, isCron: true })
+        .catch((err) => {
+          console.error('[Instagram Cron] Błąd synchronizacji:', err.message);
+        });
+    }
+  }, 5 * 60 * 1000); // Co 5 minut sprawdzamy nowe komentarze i wiadomości DM na Instagramie (tylko gdy INSTAGRAM_AUTO_SYNC=true)
+} else if (process.env.INSTAGRAM_ACCESS_TOKEN) {
+  console.log('ℹ️ [Instagram Cron] Polling w tle wyłączony (ustaw INSTAGRAM_AUTO_SYNC=true po odblokowaniu tokena Meta). Webhook /api/instagram/webhook aktywny.');
+}
 
 

@@ -1,6 +1,13 @@
 import { Client as ZadarmaClient } from 'zadarma-api';
 import twilio from 'twilio';
 import { prisma } from '../../prisma';
+import { SMSService } from '../sms/SMSService';
+
+export interface OutboundCallOptions {
+  timeLimitSeconds?: number;
+  polishOnly?: boolean;
+  statusCallbackUrl?: string;
+}
 
 export class VoiceOutboundService {
   private static zadarmaKey = process.env.ZADARMA_KEY;
@@ -11,7 +18,21 @@ export class VoiceOutboundService {
 
   public static activeOutboundCalls = new Map<string, string>();
 
-  static async initiateCall(taskId: string, targetPhone: string, tenantId?: string): Promise<boolean> {
+  static async initiateCall(
+    taskId: string,
+    targetPhone: string,
+    tenantId?: string,
+    options?: OutboundCallOptions
+  ): Promise<boolean> {
+    if (options?.polishOnly) {
+      const phoneClass = SMSService.classifyPhoneNumber(targetPhone);
+      if (!phoneClass.isPolish || !phoneClass.isValid) {
+        console.warn(`🚫 [VoiceOutbound] Odrzucono połączenie wychodzące (wymagany polski numer +48): ${targetPhone} (${phoneClass.reason || 'spoza Polski'})`);
+        return false;
+      }
+      targetPhone = phoneClass.formattedNumber;
+    }
+
     const normalizedPhone = targetPhone.replace('+', '');
     this.activeOutboundCalls.set(normalizedPhone, taskId);
     this.activeOutboundCalls.set(`+${normalizedPhone}`, taskId);
@@ -23,7 +44,11 @@ export class VoiceOutboundService {
 
     // Jeśli mamy skonfigurowane Twilio, używamy bezpośrednio Twilio REST API
     if (this.twilioSid && this.twilioToken) {
-      console.log(`[VoiceOutbound] Inicjowanie połączenia przez Twilio REST API do: ${targetPhone}`);
+      const timeLimitSeconds = options?.timeLimitSeconds && options.timeLimitSeconds >= 5
+        ? Math.round(options.timeLimitSeconds)
+        : undefined;
+
+      console.log(`[VoiceOutbound] Inicjowanie połączenia przez Twilio REST API do: ${targetPhone}${timeLimitSeconds ? ` (timeLimit: ${timeLimitSeconds}s)` : ''}`);
       const client = twilio(this.twilioSid, this.twilioToken);
       const twiml = `
         <Response>
@@ -32,6 +57,7 @@ export class VoiceOutboundService {
               <Parameter name="outboundTaskId" value="${taskId}" />
               <Parameter name="callerPhone" value="${targetPhone}" />
               ${tenantId ? `<Parameter name="tenantId" value="${tenantId}" />` : ''}
+              ${timeLimitSeconds ? `<Parameter name="maxDurationSeconds" value="${timeLimitSeconds}" />` : ''}
             </Stream>
           </Connect>
         </Response>
@@ -41,13 +67,24 @@ export class VoiceOutboundService {
       // Dla połączeń wychodzących bota do klienta (np. potwierdzenie rezerwacji w pakiecie Premium):
       // Zawsze używamy zweryfikowanego stacjonarnego numeru centrali Twilio (TWILIO_CALLER_ID),
       // ponieważ polskie sieci komórkowe (Play/Orange/T-Mobile) blokują tranzyt VoIP prezentujący polski numer komórkowy (błąd 486 Busy / CLI Spoofing).
-      let from = process.env.TWILIO_CALLER_ID || '+48343433088';
+      const from = process.env.TWILIO_CALLER_ID || '+48343433088';
 
       // KRYTYCZNE ZABEZPIECZENIE: Nigdy nie wolno dzwonić z numeru na ten sam numer (from === to)
       // Operatorzy telekomunikacyjni odrzucają takie połączenia z błędem pętli (Failed)
       if (from === to) {
-        console.warn(`[VoiceOutbound] Wykryto from === to (${from}). Zmiana na zweryfikowany numer zastępczy centrali.`);
-        from = process.env.TWILIO_CALLER_ID || '+48343433088';
+        console.warn(`🚫 [VoiceOutbound] Odrzucono połączenie w pętli (from === to: ${from}).`);
+        this.clearCall(targetPhone);
+        return false;
+      }
+
+      const extraCallParams: Record<string, any> = {};
+      if (timeLimitSeconds) {
+        extraCallParams.timeLimit = timeLimitSeconds;
+      }
+      if (options?.statusCallbackUrl) {
+        extraCallParams.statusCallback = options.statusCallbackUrl;
+        extraCallParams.statusCallbackMethod = 'POST';
+        extraCallParams.statusCallbackEvent = ['completed'];
       }
 
       let call;
@@ -55,7 +92,8 @@ export class VoiceOutboundService {
         call = await client.calls.create({
           twiml: twiml,
           to: to,
-          from: from
+          from: from,
+          ...extraCallParams
         });
         console.log(`[VoiceOutbound] Twilio call created with Caller ID: ${from}. SID: ${call.sid}`);
         return true;
@@ -71,7 +109,8 @@ export class VoiceOutboundService {
             call = await client.calls.create({
               twiml: twiml,
               to: to,
-              from: fallbackFrom
+              from: fallbackFrom,
+              ...extraCallParams
             });
             console.log(`[VoiceOutbound] Twilio call created z numeru fallback ${fallbackFrom}. SID: ${call.sid}`);
             return true;

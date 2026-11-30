@@ -2758,30 +2758,107 @@ app.post('/api/call-logs/:id/train-faq', async (req, res) => {
   }
 });
 
+// --- Ochrona anty-abuse / IRSF dla publicznego widżetu Live Callback ---
+const CALLBACK_SECURITY_LIMITS = {
+  RAW_REQUESTS_PER_IP_15M: 15,       // Maks. surowych prób z 1 IP / 15 min (w pamięci — blokuje boty skanujące numery)
+  MAX_INFLIGHT_LOCAL: 2,             // Maks. równoległych żądań inicjacji w locie na instancji
+  MAX_CONCURRENT_ACTIVE_GLOBAL: 2,   // Globalny bezpiecznik: maks. 2 równoległe aktywne połączenia callback
+  ACTIVE_WINDOW_MS: 6 * 60 * 1000,   // 6 min okno dla aktywnego połączenia (5 min limit + 1 min bufor zestawiania)
+  MAX_GLOBAL_PER_HOUR: 10,           // Globalny bezpiecznik: maks. 10 połączeń callback / godzinę
+  MAX_GLOBAL_PER_24H: 30,            // Globalny bezpiecznik: maks. 30 połączeń callback / 24h
+  MAX_PER_PHONE_15M: 2,              // Maks. 2 próby na ten sam numer / 15 min
+  MAX_PER_PHONE_24H: 4,              // Maks. 4 próby na ten sam numer / 24h
+  MAX_PER_IP_15M: 2,                 // Maks. 2 próby z tego samego IP / 15 min
+  MAX_PER_IP_24H: 5,                 // Maks. 5 prób z tego samego IP / 24h
+  DEMO_MAX_DURATION_SECONDS: 300,    // 5 minut (automatyczne rozłączenie callback DEMO)
+  PAID_MAX_DURATION_SECONDS: 600     // 10 minut dla płatnych kont z osadzonym widżetem
+};
+
+const callbackRawIpHits = new Map<string, number[]>();
+let callbackInFlightLocal = 0;
+
+function extractClientIp(req: express.Request): string {
+  const xffRaw = (req.headers['x-forwarded-for'] as string) || '';
+  const firstHop = xffRaw.split(',')[0]?.trim();
+  const rawIp = firstHop || req.ip || req.socket?.remoteAddress || 'unknown';
+  return rawIp.replace(/^::ffff:/, '').slice(0, 64) || 'unknown';
+}
+
+function recordAndCheckRawIpFlood(ip: string, nowMs: number): boolean {
+  if (!ip || ip === 'unknown') return false;
+  const windowMs = 15 * 60 * 1000;
+  const cutoff = nowMs - windowMs;
+  const existing = (callbackRawIpHits.get(ip) || []).filter(ts => ts >= cutoff);
+  existing.push(nowMs);
+  callbackRawIpHits.set(ip, existing);
+
+  // Okresowe sprzątanie starych wpisów, by uniknąć wycieku pamięci
+  if (callbackRawIpHits.size > 500) {
+    for (const [key, timestamps] of callbackRawIpHits.entries()) {
+      const fresh = timestamps.filter(ts => ts >= cutoff);
+      if (fresh.length === 0) callbackRawIpHits.delete(key);
+      else callbackRawIpHits.set(key, fresh);
+    }
+  }
+  return existing.length > CALLBACK_SECURITY_LIMITS.RAW_REQUESTS_PER_IP_15M;
+}
+
 // --- Widżet Live Callback w 30 sekund (Landing Page i Zewnętrzne WWW) ---
 app.post('/api/callback/request', async (req, res) => {
+  const nowMs = Date.now();
+  const clientIp = extractClientIp(req);
+
+  // 0. Szybki filtr w pamięci przed bazą danych (odcina boty skanujące dziesiątki numerów)
+  if (recordAndCheckRawIpFlood(clientIp, nowMs)) {
+    console.warn(`🚫 [LiveCallback] Blokada raw flood z IP ${clientIp}`);
+    return res.status(429).json({
+      error: 'Zbyt wiele żądań z tego adresu IP. Prosimy spróbować ponownie za 15 minut.'
+    });
+  }
+
+  let acquiredInFlight = false;
   try {
     const { phoneNumber, tenantId, name, source } = req.body || {};
-    if (!phoneNumber || typeof phoneNumber !== 'string') {
-      return res.status(400).json({ error: 'Podaj poprawny numer telefonu' });
+    if (!phoneNumber || typeof phoneNumber !== 'string' || phoneNumber.trim().length > 32) {
+      return res.status(400).json({ error: 'Podaj poprawny polski numer telefonu (+48).' });
     }
 
-    let cleaned = phoneNumber.replace(/[\s\-()]/g, '');
-    if (!cleaned.startsWith('+')) {
-      if (cleaned.length === 9) {
-        cleaned = '+48' + cleaned;
-      } else if (cleaned.startsWith('48') && cleaned.length === 11) {
-        cleaned = '+' + cleaned;
-      } else {
-        cleaned = '+48' + cleaned;
-      }
+    // 1. Twarda whitelista wyłącznie polskich numerów (+48) z blokadą numerów premium/specjalnych (70x, 80x itd.)
+    const phoneClass = SMSService.classifyPhoneNumber(phoneNumber);
+    if (!phoneClass.isPolish) {
+      const trimmedRaw = phoneNumber.trim();
+      const looksInternational = trimmedRaw.startsWith('+') || trimmedRaw.startsWith('00') || phoneClass.isValid;
+      console.warn(`🚫 [LiveCallback] Odrzucono numer spoza Polski: "${trimmedRaw}" (IP: ${clientIp})`);
+      return res.status(400).json({
+        error: looksInternational
+          ? 'Obsługujemy wyłącznie polskie numery telefonów (+48).'
+          : 'Nieprawidłowy numer telefonu. Podaj 9-cyfrowy polski numer telefonu (+48).'
+      });
     }
 
-    if (!/^\+\d{9,15}$/.test(cleaned)) {
-      return res.status(400).json({ error: 'Nieprawidłowy format numeru telefonu. Wymagane min. 9 cyfr.' });
+    if (!phoneClass.isValid) {
+      console.warn(`🚫 [LiveCallback] Odrzucono niepoprawny/specjalny polski numer: "${phoneNumber}" (${phoneClass.reason}) (IP: ${clientIp})`);
+      const isSpecialNumber = Boolean(phoneClass.reason && phoneClass.reason.toLowerCase().includes('specjaln'));
+      return res.status(400).json({
+        error: isSpecialNumber
+          ? 'Numer specjalny lub o podwyższonej opłacie nie jest obsługiwany. Podaj standardowy polski numer telefonu (+48).'
+          : 'Nieprawidłowy format polskiego numeru telefonu. Wymagane 9 cyfr (np. 500 123 456).'
+      });
     }
 
-    // Wyznacz tenanta dla połączenia
+    const cleaned = phoneClass.formattedNumber; // Zawsze znormalizowane +48XXXXXXXXX
+
+    // 2. Lokalny bezpiecznik równoległych inicjacji (eliminuje bursty w tej samej milisekundzie)
+    if (callbackInFlightLocal >= CALLBACK_SECURITY_LIMITS.MAX_INFLIGHT_LOCAL) {
+      console.warn(`🚫 [LiveCallback] Odrzucono burst równoległych żądań (inFlight=${callbackInFlightLocal}, IP: ${clientIp})`);
+      return res.status(429).json({
+        error: 'Wszystkie linie szybkiego kontaktu są w tej chwili zajęte. Spróbuj ponownie za chwilę.'
+      });
+    }
+    callbackInFlightLocal++;
+    acquiredInFlight = true;
+
+    // 3. Wyznacz tenanta dla połączenia
     let targetTenant = null;
     if (tenantId) {
       targetTenant = await prisma.tenant.findUnique({
@@ -2805,22 +2882,123 @@ app.post('/api/callback/request', async (req, res) => {
       return res.status(404).json({ error: 'Nie znaleziono aktywnego profilu asystenta' });
     }
 
-    // Ochrona przed spamem (Rate limit: maks 3 zapytania na ten sam numer w ciągu 10 minut)
-    const tenMinutesAgo = new Date(Date.now() - 10 * 60 * 1000);
-    const recentAttempts = await prisma.outboundQueue.count({
+    if (targetTenant.isSuspended) {
+      return res.status(403).json({ error: 'Profil asystenta jest tymczasowo zawieszony.' });
+    }
+
+    // 4. Ochrona przed pętlą połączenia na własny numer centrali / asystenta
+    const blockedSelfNumbers = new Set(
+      [
+        process.env.TWILIO_CALLER_ID || '+48343433088',
+        '+48343433088',
+        targetTenant.assignedPhoneNumber || ''
+      ]
+        .filter(Boolean)
+        .map(n => SMSService.classifyPhoneNumber(n).formattedNumber || n)
+    );
+    if (blockedSelfNumbers.has(cleaned)) {
+      console.warn(`🚫 [LiveCallback] Próba oddzwonienia na numer własny centrali: ${cleaned} (IP: ${clientIp})`);
+      return res.status(400).json({ error: 'Nie można zamówić oddzwonienia na numer centrali asystenta.' });
+    }
+
+    // 5. Wielowarstwowe limity w PostgreSQL (bezpieczne dla wielu instancji Cloud Run):
+    //    - globalny limit równoległych aktywnych callbacków (max 2)
+    //    - globalny limit godzinowy (max 10/h) i dobowy (max 30/24h)
+    //    - limit per numer telefonu (max 2/15 min, max 4/24h)
+    //    - limit per adres IP (max 2/15 min, max 5/24h)
+    const activeCutoff = new Date(nowMs - CALLBACK_SECURITY_LIMITS.ACTIVE_WINDOW_MS);
+    const fifteenMinutesAgo = new Date(nowMs - 15 * 60 * 1000);
+    const oneHourAgo = new Date(nowMs - 60 * 60 * 1000);
+    const twentyFourHoursAgo = new Date(nowMs - 24 * 60 * 60 * 1000);
+
+    const recentVoiceTasks = await prisma.outboundQueue.findMany({
       where: {
-        targetPhone: cleaned,
-        scheduledFor: { gte: tenMinutesAgo }
+        channel: 'voice',
+        scheduledFor: { gte: twentyFourHoursAgo }
+      },
+      select: {
+        id: true,
+        targetPhone: true,
+        status: true,
+        scheduledFor: true,
+        payload: true
       }
     });
 
-    if (recentAttempts >= 3) {
+    const recentCallbacks = recentVoiceTasks.filter(
+      t => typeof t.payload === 'object' && t.payload !== null && (t.payload as any).type === 'live_callback_30s'
+    );
+
+    const activeConcurrent = recentCallbacks.filter(
+      t => t.status === 'in_progress' && t.scheduledFor >= activeCutoff
+    ).length;
+    if (activeConcurrent >= CALLBACK_SECURITY_LIMITS.MAX_CONCURRENT_ACTIVE_GLOBAL) {
+      console.warn(`🚫 [LiveCallback] Osiągnięto globalny limit równoległych połączeń (${activeConcurrent}/${CALLBACK_SECURITY_LIMITS.MAX_CONCURRENT_ACTIVE_GLOBAL}). IP: ${clientIp}`);
       return res.status(429).json({
-        error: 'Przekroczono limit prób szybkiego kontaktu. Prosimy spróbować ponownie za kilkanaście minut lub zadzwonić bezpośrednio.'
+        error: 'Wszystkie linie szybkiego kontaktu są obecnie zajęte. Spróbuj ponownie za kilka minut lub zadzwoń bezpośrednio.'
       });
     }
 
-    // Zarejestruj zadanie połączenia wychodzącego ze statusem in_progress (zapobiega dublowaniu przez cron OutboundProcessor)
+    const globalLastHour = recentCallbacks.filter(t => t.scheduledFor >= oneHourAgo).length;
+    if (globalLastHour >= CALLBACK_SECURITY_LIMITS.MAX_GLOBAL_PER_HOUR) {
+      console.warn(`🚫 [LiveCallback] Osiągnięto globalny limit godzinowy (${globalLastHour}/${CALLBACK_SECURITY_LIMITS.MAX_GLOBAL_PER_HOUR}). IP: ${clientIp}`);
+      return res.status(429).json({
+        error: 'Osiągnięto chwilowy limit połączeń szybkiego kontaktu. Spróbuj ponownie później lub zadzwoń bezpośrednio.'
+      });
+    }
+
+    const globalLast24h = recentCallbacks.length;
+    if (globalLast24h >= CALLBACK_SECURITY_LIMITS.MAX_GLOBAL_PER_24H) {
+      console.warn(`🚫 [LiveCallback] Osiągnięto globalny limit dobowy (${globalLast24h}/${CALLBACK_SECURITY_LIMITS.MAX_GLOBAL_PER_24H}). IP: ${clientIp}`);
+      return res.status(429).json({
+        error: 'Osiągnięto dzienny limit połączeń szybkiego kontaktu. Zadzwoń bezpośrednio na nasz numer.'
+      });
+    }
+
+    const phoneLast15m = recentCallbacks.filter(
+      t => t.targetPhone === cleaned && t.scheduledFor >= fifteenMinutesAgo
+    ).length;
+    if (phoneLast15m >= CALLBACK_SECURITY_LIMITS.MAX_PER_PHONE_15M) {
+      console.warn(`🚫 [LiveCallback] Limit per numer (15m) dla ${cleaned}: ${phoneLast15m}/${CALLBACK_SECURITY_LIMITS.MAX_PER_PHONE_15M} (IP: ${clientIp})`);
+      return res.status(429).json({
+        error: 'Przekroczono limit prób szybkiego kontaktu dla tego numeru. Spróbuj ponownie za 15 minut lub zadzwoń bezpośrednio.'
+      });
+    }
+
+    const phoneLast24h = recentCallbacks.filter(t => t.targetPhone === cleaned).length;
+    if (phoneLast24h >= CALLBACK_SECURITY_LIMITS.MAX_PER_PHONE_24H) {
+      console.warn(`🚫 [LiveCallback] Limit per numer (24h) dla ${cleaned}: ${phoneLast24h}/${CALLBACK_SECURITY_LIMITS.MAX_PER_PHONE_24H} (IP: ${clientIp})`);
+      return res.status(429).json({
+        error: 'Osiągnięto dzienny limit połączeń zwrotnych dla tego numeru telefonu.'
+      });
+    }
+
+    if (clientIp !== 'unknown') {
+      const ipLast15m = recentCallbacks.filter(
+        t => (t.payload as any)?.clientIp === clientIp && t.scheduledFor >= fifteenMinutesAgo
+      ).length;
+      if (ipLast15m >= CALLBACK_SECURITY_LIMITS.MAX_PER_IP_15M) {
+        console.warn(`🚫 [LiveCallback] Limit per IP (15m) dla ${clientIp}: ${ipLast15m}/${CALLBACK_SECURITY_LIMITS.MAX_PER_IP_15M}`);
+        return res.status(429).json({
+          error: 'Przekroczono limit prób szybkiego kontaktu z tego połączenia internetowego. Spróbuj ponownie za 15 minut.'
+        });
+      }
+
+      const ipLast24h = recentCallbacks.filter(t => (t.payload as any)?.clientIp === clientIp).length;
+      if (ipLast24h >= CALLBACK_SECURITY_LIMITS.MAX_PER_IP_24H) {
+        console.warn(`🚫 [LiveCallback] Limit per IP (24h) dla ${clientIp}: ${ipLast24h}/${CALLBACK_SECURITY_LIMITS.MAX_PER_IP_24H}`);
+        return res.status(429).json({
+          error: 'Osiągnięto dzienny limit prób szybkiego kontaktu z tego adresu IP.'
+        });
+      }
+    }
+
+    const isDemoCallback = targetTenant.name === 'DEMO' || targetTenant.businessProfile === 'demo';
+    const maxDurationSeconds = isDemoCallback
+      ? CALLBACK_SECURITY_LIMITS.DEMO_MAX_DURATION_SECONDS
+      : CALLBACK_SECURITY_LIMITS.PAID_MAX_DURATION_SECONDS;
+
+    // 6. Zarejestruj zadanie ze statusem in_progress (z clientIp i limitem czasu rozmowy)
     const outboundTask = await prisma.outboundQueue.create({
       data: {
         tenantId: targetTenant.id,
@@ -2830,28 +3008,59 @@ app.post('/api/callback/request', async (req, res) => {
         scheduledFor: new Date(),
         payload: {
           type: 'live_callback_30s',
-          name: name || 'Klient ze strony WWW',
-          source: source || 'landing_page_widget'
+          name: (typeof name === 'string' && name.trim()) ? name.trim().slice(0, 80) : 'Klient ze strony WWW',
+          source: (typeof source === 'string' && source.trim()) ? source.trim().slice(0, 60) : 'landing_page_widget',
+          clientIp,
+          maxDurationSeconds
         }
       }
     });
 
-    console.log(`⚡ [LiveCallback] Zainicjowano Live Callback do ${cleaned} dla: ${targetTenant.name} (task: ${outboundTask.id})`);
+    // 7. Deterministyczna weryfikacja post-insert (chroni przed równoczesnym wyścigiem między wieloma instancjami Cloud Run)
+    const concurrentCheckRows = await prisma.outboundQueue.findMany({
+      where: {
+        channel: 'voice',
+        status: 'in_progress',
+        scheduledFor: { gte: activeCutoff }
+      },
+      orderBy: [{ scheduledFor: 'asc' }, { id: 'asc' }],
+      select: { id: true, payload: true }
+    });
+    const activeLiveIds = concurrentCheckRows
+      .filter(r => typeof r.payload === 'object' && r.payload !== null && (r.payload as any).type === 'live_callback_30s')
+      .map(r => r.id);
 
-    // Natychmiastowe synchroniczne wywołanie połączenia z AWAIT
-    // Zapobiega zamrożeniu CPU przez Cloud Run przed wykonaniem żądania do Twilio REST API
+    const allowedSlots = activeLiveIds.slice(0, CALLBACK_SECURITY_LIMITS.MAX_CONCURRENT_ACTIVE_GLOBAL);
+    if (!allowedSlots.includes(outboundTask.id)) {
+      await prisma.outboundQueue.delete({ where: { id: outboundTask.id } }).catch(() => {});
+      console.warn(`🚫 [LiveCallback] Race-guard odrzucił nadmiarowe równoległe połączenie (${activeLiveIds.length} aktywnych). IP: ${clientIp}`);
+      return res.status(429).json({
+        error: 'Wszystkie linie szybkiego kontaktu są obecnie zajęte. Spróbuj ponownie za kilka minut.'
+      });
+    }
+
+    console.log(`⚡ [LiveCallback] Zainicjowano Live Callback do ${cleaned} dla: ${targetTenant.name} (task: ${outboundTask.id}, IP: ${clientIp}, limit: ${maxDurationSeconds}s)`);
+
+    // 8. Natychmiastowe synchroniczne wywołanie połączenia z twardym limitem czasu (5 min dla DEMO) i statusCallback
+    const host = process.env.HOST || 'beautyvoice-bff-739272851032.europe-central2.run.app';
+    const statusCallbackUrl = `https://${host}/api/twilio-outbound-status?taskId=${encodeURIComponent(outboundTask.id)}`;
+
     let callInitiated = false;
     try {
-      callInitiated = await VoiceOutboundService.initiateCall(outboundTask.id, cleaned);
+      callInitiated = await VoiceOutboundService.initiateCall(outboundTask.id, cleaned, targetTenant.id, {
+        timeLimitSeconds: maxDurationSeconds,
+        polishOnly: true,
+        statusCallbackUrl
+      });
     } catch (callErr: any) {
       console.error('[LiveCallback] Błąd wywołania VoiceOutboundService:', callErr.message);
     }
 
     if (!callInitiated) {
-      // Jeśli natychmiastowe połączenie zwróciło błąd, oznacz jako failed i zwróć błąd
+      // Jeśli natychmiastowe połączenie zwróciło błąd, oznacz jako failed (zwalnia slot równoległy, ale liczy się do rate-limitu)
       await prisma.outboundQueue.update({
         where: { id: outboundTask.id },
-        data: { status: 'failed', errorMessage: 'Błąd inicjacji połączenia telefonicznego' }
+        data: { status: 'failed', processedAt: new Date(), errorMessage: 'Błąd inicjacji połączenia telefonicznego' }
       }).catch(() => {});
 
       return res.status(500).json({
@@ -2864,11 +3073,52 @@ app.post('/api/callback/request', async (req, res) => {
       message: 'Zlecono połączenie. Odbierz telefon w ciągu kilku sekund!',
       taskId: outboundTask.id,
       countdownSeconds: 30,
+      maxDurationSeconds,
       targetPhone: cleaned
     });
   } catch (err: any) {
     console.error('[LiveCallback] Błąd:', err);
     res.status(500).json({ error: err.message || 'Wystąpił błąd podczas zamawiania połączenia' });
+  } finally {
+    if (acquiredInFlight) {
+      callbackInFlightLocal = Math.max(0, callbackInFlightLocal - 1);
+    }
+  }
+});
+
+// Webhook statusu połączenia wychodzącego Twilio (zwalnia slot równoległy po zakończeniu lub nieodebraniu callbacku)
+app.post('/api/twilio-outbound-status', async (req, res) => {
+  try {
+    const taskId = typeof req.query.taskId === 'string' ? req.query.taskId : '';
+    const callStatus = String(req.body?.CallStatus || '').toLowerCase();
+    const accountSid = String(req.body?.AccountSid || '');
+    const expectedSid = process.env.TWILIO_ACCOUNT_SID || '';
+
+    if (expectedSid && accountSid !== expectedSid) {
+      console.warn('🚫 [TwilioOutboundStatus] Odrzucono nieautoryzowany webhook (niezgodny AccountSid).');
+      return res.status(403).send('Forbidden');
+    }
+
+    if (taskId && ['completed', 'busy', 'no-answer', 'failed', 'canceled'].includes(callStatus)) {
+      const task = await prisma.outboundQueue.findUnique({ where: { id: taskId } });
+      const payload = (task && typeof task.payload === 'object' && task.payload !== null) ? task.payload as any : {};
+      if (task && task.status === 'in_progress' && payload.type === 'live_callback_30s') {
+        const nextStatus = callStatus === 'completed' ? 'done' : 'failed';
+        await prisma.outboundQueue.update({
+          where: { id: task.id },
+          data: {
+            status: nextStatus,
+            processedAt: new Date(),
+            errorMessage: nextStatus === 'failed' ? `Twilio status: ${callStatus}` : undefined
+          }
+        });
+        console.log(`📞 [TwilioOutboundStatus] Zamknięto live_callback_30s (${task.id}) -> status=${nextStatus} (Twilio: ${callStatus})`);
+      }
+    }
+    res.status(200).send('OK');
+  } catch (err: any) {
+    console.error('[TwilioOutboundStatus] Błąd:', err);
+    res.status(200).send('OK');
   }
 });
 
@@ -3085,9 +3335,15 @@ app.get('/api/instagram/status', async (req, res) => {
       instagramService.getProfile(),
       instagramService.getRecentMedia(Number(req.query.limit) || 11),
     ]);
-    return res.json({ success: true, profile, media });
+    return res.json({ success: true, autoSync: instagramService.getAutoSyncStatus(), profile, media });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message });
+    const statusCode = err?.isAccessBlocked ? 503 : 500;
+    return res.status(statusCode).json({
+      success: false,
+      error: err.message,
+      isAccessBlocked: Boolean(err?.isAccessBlocked),
+      autoSync: instagramService.getAutoSyncStatus(),
+    });
   }
 });
 

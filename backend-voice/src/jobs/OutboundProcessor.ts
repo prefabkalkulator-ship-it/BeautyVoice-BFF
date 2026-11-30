@@ -26,6 +26,10 @@ export async function processOutboundQueue(forceImmediate: boolean = false) {
 
     for (const staleTask of staleVoiceTasks) {
       const payload = (typeof staleTask.payload === 'object' && staleTask.payload !== null) ? staleTask.payload as any : {};
+      // Natychmiastowe callbacki ze strony WWW (live_callback_30s) nie podlegają automatycznym ponowieniom przez cron
+      if (payload.type === 'live_callback_30s') {
+        continue;
+      }
       const currentAttempts = payload.attempts || 1;
       const maxAttempts = payload.maxAttempts || 3;
 

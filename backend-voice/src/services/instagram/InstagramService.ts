@@ -42,6 +42,27 @@ export interface InstagramMediaItem {
 export class InstagramService {
   private processedCommentIds = new Set<string>();
   private processedMessageIds = new Set<string>();
+  private autoSyncBlockedReason: string | null = null;
+  private autoSyncBlockedAt: string | null = null;
+
+  public isAutoSyncBlocked(): boolean {
+    return this.autoSyncBlockedReason !== null;
+  }
+
+  public getAutoSyncStatus() {
+    return {
+      cronEnabled: process.env.INSTAGRAM_AUTO_SYNC === 'true',
+      hasAccessToken: Boolean(this.accessToken),
+      blocked: this.isAutoSyncBlocked(),
+      blockedReason: this.autoSyncBlockedReason,
+      blockedAt: this.autoSyncBlockedAt,
+    };
+  }
+
+  public resetAutoSyncBlock(): void {
+    this.autoSyncBlockedReason = null;
+    this.autoSyncBlockedAt = null;
+  }
 
   private get accessToken(): string {
     return (process.env.INSTAGRAM_ACCESS_TOKEN || '').trim();
@@ -97,8 +118,22 @@ export class InstagramService {
     const data = await res.json();
 
     if (!res.ok || (data as any)?.error) {
-      const errMsg = (data as any)?.error?.message || `HTTP ${res.status}`;
-      throw new Error(`Instagram Graph API Error (${endpoint}): ${errMsg}`);
+      const graphErr = (data as any)?.error || {};
+      const errMsg = graphErr.message || `HTTP ${res.status}`;
+      const code = Number(graphErr.code || 0);
+      const subcode = Number(graphErr.error_subcode || 0);
+      const isAccessBlocked =
+        code === 200 ||
+        code === 190 ||
+        code === 10 ||
+        subcode === 5258005 ||
+        /API access blocked|Invalid OAuth|Error validating access token/i.test(errMsg);
+
+      const error: any = new Error(`Instagram Graph API Error (${endpoint}): ${errMsg}`);
+      error.isAccessBlocked = isAccessBlocked;
+      error.graphCode = code;
+      error.graphSubcode = subcode;
+      throw error;
     }
 
     return data as T;
@@ -347,12 +382,51 @@ Napisz konkretną, naturalną odpowiedź na podstawie Bazy Wiedzy EVA DEMO (maks
     dryRun?: boolean;
     maxCommentReplies?: number;
     processDms?: boolean;
+    isCron?: boolean;
   } = {}) {
     const dryRun = Boolean(options.dryRun);
     const maxCommentReplies = options.maxCommentReplies ?? 5;
     const processDms = options.processDms ?? true;
+    const isCron = Boolean(options.isCron);
 
-    const mediaList = await this.getRecentMedia(15);
+    if (isCron && this.isAutoSyncBlocked()) {
+      return {
+        dryRun,
+        checkedMediaCount: 0,
+        actionsCount: 0,
+        actions: [],
+        pausedByAccessBlock: true,
+        reason: this.autoSyncBlockedReason,
+      };
+    }
+
+    if (!isCron) {
+      this.resetAutoSyncBlock();
+    }
+
+    let mediaList: InstagramMediaItem[];
+    try {
+      mediaList = await this.getRecentMedia(15);
+    } catch (err: any) {
+      if (err?.isAccessBlocked) {
+        this.autoSyncBlockedReason = err.message;
+        this.autoSyncBlockedAt = new Date().toISOString();
+        if (isCron) {
+          console.warn(
+            `⚠️ [Instagram Cron] Automatyczna synchronizacja wstrzymana do odnowienia dostępu Meta (${err.message}). Webhook i ręczny /api/instagram/sync pozostają dostępne.`
+          );
+          return {
+            dryRun,
+            checkedMediaCount: 0,
+            actionsCount: 0,
+            actions: [],
+            pausedByAccessBlock: true,
+            reason: err.message,
+          };
+        }
+      }
+      throw err;
+    }
     const actions: Array<{
       type: 'comment_reply' | 'private_reply_dm' | 'dm_reply';
       mediaId?: string;

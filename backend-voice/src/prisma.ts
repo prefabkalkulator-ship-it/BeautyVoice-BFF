@@ -14,6 +14,9 @@ const pool = new Pool({
   keepAlive: true,
   ssl: { rejectUnauthorized: false }
 });
+pool.on('error', (err) => {
+  console.warn('⚠️ [DB Pool] Zerwane bezczynne połączenie z bazą (pula odtworzy je automatycznie):', err.message);
+});
 const adapter = new PrismaPg(pool);
 
 export const prisma = new PrismaClient({ adapter });

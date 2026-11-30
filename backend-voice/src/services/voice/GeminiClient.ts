@@ -10,6 +10,7 @@ export interface GeminiClientCallbacks {
   onInterrupted?: () => void;
   onTurnComplete?: () => void;
   onVoiceActivity?: () => void;
+  onClose?: (code: number, reason: string) => void;
   voiceName: string;
   businessProfile: string;
   bookingMode: string;
@@ -55,12 +56,14 @@ export class GeminiClient {
   private ws: WebSocket | null = null;
   private callbacks: GeminiClientCallbacks;
   private pendingGreetingObj: any = null;
+  private intentionalClose: boolean = false;
 
   constructor(callbacks: GeminiClientCallbacks) {
     this.callbacks = callbacks;
   }
 
   connect() {
+    this.intentionalClose = false;
     const apiKey = process.env.GEMINI_API_KEY;
     if (!apiKey) {
       console.error('[Gemini] Brak klucza GEMINI_API_KEY.');
@@ -77,7 +80,11 @@ export class GeminiClient {
 
     this.ws.on('message', (data: Buffer | string) => this.handleMessage(data));
     this.ws.on('close', (code, reason) => {
-      console.log(`🔌 [Gemini] Zamknięto połączenie. Kod: ${code}, Powód: ${reason.toString()}`);
+      const reasonStr = reason.toString();
+      console.log(`🔌 [Gemini] Zamknięto połączenie. Kod: ${code}, Powód: ${reasonStr}`);
+      if (!this.intentionalClose) {
+        this.callbacks.onClose?.(code, reasonStr);
+      }
     });
     this.ws.on('error', (err) => console.error('[Gemini] Błąd WS:', err));
   }
@@ -284,6 +291,7 @@ export class GeminiClient {
   }
 
   close() {
+    this.intentionalClose = true;
     this.ws?.close();
   }
 }
