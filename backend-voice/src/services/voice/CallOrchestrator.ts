@@ -3,6 +3,7 @@ import twilio from 'twilio';
 import { AudioPipeline } from './AudioPipeline';
 import { VADService } from './VADService';
 import { GeminiClient } from './GeminiClient';
+import { resolveVoiceModelConfig } from '../../config/aiModels';
 import { prisma } from '../../prisma';
 import { PushService } from '../PushService';
 
@@ -67,6 +68,10 @@ export class CallOrchestrator {
   private readonly CALL_DURATION_WARNING_MS: number = 480000; // 8 minut
   private isLiveCallback: boolean = false;
   private customMaxDurationMs: number | null = null;
+  private resolvedVoiceModel: string = '';
+  private isCanaryModel: boolean = false;
+  private isModelInteractionInProgress: boolean = false;
+  private modelInteractionInProgressSince: number = 0;
   
   private voiceName: string = "Kore";
   private businessProfile: string = "solo";
@@ -224,7 +229,24 @@ export class CallOrchestrator {
         clearTimeout(this.maxDurationFallbackTimeout);
         this.maxDurationFallbackTimeout = null;
       }
-      if (this.geminiClient) this.geminiClient.close();
+      if (this.geminiClient) {
+        const usage = this.geminiClient.getUsageSummary();
+        const info = this.geminiClient.getModelInfo();
+        const durSec = this.callStartTime ? Math.round((Date.now() - this.callStartTime) / 1000) : 0;
+        const avgCachePct = usage.sumPromptTokens > 0
+          ? Math.round((usage.sumCachedTokens / usage.sumPromptTokens) * 100)
+          : 0;
+        console.log(
+          `📊 [Call Usage Summary] ${this.isCanaryModel ? 'CANARY' : 'STABLE'} ` +
+          `tenant="${this.tenantName}" role=${this.callerRole} dialed="${this.dialedNumber}" ` +
+          `dur=${durSec}s model=${info.model} api=${info.apiVersion}` +
+          (info.thinkingLevel ? ` thinking=${info.thinkingLevel}` : '') +
+          ` evts=${usage.turnsWithUsage} sumPrompt=${usage.sumPromptTokens} sumCached=${usage.sumCachedTokens} (${avgCachePct}%) ` +
+          `sumResp=${usage.sumResponseTokens} sumThoughts=${usage.sumThoughtsTokens} ` +
+          `lastPrompt=${usage.lastPromptTokens} lastCached=${usage.lastCachedTokens} resumes=${usage.resumptionsCount}`
+        );
+        this.geminiClient.close();
+      }
       if (this.isLiveCallback && this.outboundTaskId) {
         await prisma.outboundQueue.updateMany({
           where: { id: this.outboundTaskId, status: 'in_progress' },
@@ -521,7 +543,12 @@ export class CallOrchestrator {
 
   private checkSilenceTimeout() {
     const now = Date.now();
-    const silentDuration = now - this.lastActivityTime;
+    if (this.isModelInteractionInProgress && (now - this.modelInteractionInProgressSince) > 25000) {
+      console.warn('⏱️ [CallOrchestrator] Przekroczono 25s w interactionStatus=IN_PROGRESS — przywracam watchdog ciszy.');
+      this.isModelInteractionInProgress = false;
+      this.lastActivityTime = now;
+    }
+    const silentDuration = this.isModelInteractionInProgress ? 0 : (now - this.lastActivityTime);
 
     // Etap 1 (10s ciszy): Uprzejme pytanie sprawdzające łączność
     // Zapobiega przedwczesnemu ucięciu rozmowy, gdy rozmówca robi naturalną pauzę w wypowiedzi
@@ -757,11 +784,31 @@ export class CallOrchestrator {
     this.piiRedactionEnabled = isPiiRedactionEnabledForTenant(tenant);
     this.secretPins = [tenant?.pinCode || '', tenant?.confidentialPin || ''].filter(Boolean);
 
+    const voiceConfig = resolveVoiceModelConfig({
+      tenant,
+      dialedNumber: this.dialedNumber
+    });
+    this.resolvedVoiceModel = voiceConfig.model;
+    this.isCanaryModel = voiceConfig.isCanary;
+    console.log(
+      `${voiceConfig.isCanary ? '🧪 [CANARY]' : '📞 [STABLE]'} [CallOrchestrator] ` +
+      `tenant="${this.tenantName}" role=${this.callerRole} dialed="${this.dialedNumber}" -> ` +
+      `model=${voiceConfig.model} api=${voiceConfig.apiVersion} reason=${voiceConfig.reason}` +
+      (voiceConfig.thinkingLevel ? ` thinking=${voiceConfig.thinkingLevel}` : '') +
+      (voiceConfig.enableSessionResumption ? ' resumption=on' : '') +
+      (voiceConfig.enableContextCompression ? ' compression=on' : '')
+    );
+
     this.geminiClient = new GeminiClient({
       onAudioReceived: (audioBase64) => this.streamGeminiAudioToCaller(audioBase64),
       onToolCall: (toolCall) => this.orchestrateToolCallWithFiller(toolCall),
       onInterrupted: () => this.handleGeminiInterrupted(),
-      onTurnComplete: () => this.handleGeminiTurnComplete(),
+      onTurnComplete: (meta) => this.handleGeminiTurnComplete(meta),
+      voiceModel: voiceConfig.model,
+      apiVersion: voiceConfig.apiVersion,
+      thinkingLevel: voiceConfig.thinkingLevel,
+      enableSessionResumption: voiceConfig.enableSessionResumption,
+      enableContextCompression: voiceConfig.enableContextCompression,
       onVoiceActivity: () => {
         this.lastActivityTime = Date.now();
         this.silencePromptSent = false;
@@ -943,7 +990,7 @@ NAJPIERW wypowiedz dokładnie pierwsze zdanie otwierające: "${openingSentence}"
                }
             } else if ((this.tenantName === 'DEMO' || this.businessProfile === 'demo') && this.geminiClient) {
               // LINIA TESTOWA DEMO (EVA Brand Ambassador)
-              contextText = `Połączenie na linię testową EVA. Rozpocznij powitanie słowami: "${timeGreeting}, witamy na linii testowej platformy EasyVoiceAssistant, w skrócie EVA. Twój przyszły asystent głosowy. O czym chciałbyś porozmawiać – o tym, jak działam, czy wolisz poznać ceny naszych pakietów?". Mów ze świeżą energią, rześkim, uśmiechniętym głosem i nienaganną, wyraźną dykcją w pewnym, żwawym tempie (kategoryczny zakaz mówienia sennie czy powoli!). Domyślnym językiem rozmowy jest w 100% język polski (akcent rozmówcy oraz pojęcia techniczne o rdzeniach łacińskich to w 100% język polski, a nie rumuński!). Gdy rozmówca mówi w obcym języku, zastosuj Bramkę Weryfikacyjną (jedno pytanie weryfikacyjne i zamilknij). Kategoryczny zakaz samowolnej zmiany języka i kategoryczny zakaz makaronizmów.`;
+              contextText = `Połączenie na linię testową EVA. Rozpocznij powitanie słowami: "${timeGreeting}, witamy na linii testowej platformy EasyVoiceAssistant, w skrócie EVA. Twój przyszły asystent głosowy. O czym chciałbyś porozmawiać – o tym, jak działam, czy wolisz poznać ceny naszych pakietów?". Mów ze świeżą energią, rześkim, uśmiechniętym głosem i nienaganną, wyraźną dykcją w pewnym, żwawym tempie (kategoryczny zakaz mówienia sennie czy powoli!). Domyślnym językiem rozmowy jest w 100% język polski (akcent rozmówcy oraz pojęcia techniczne o rdzeniach łacińskich to w 100% język polski, a nie rumuński!). Gdy rozmówca mówi w obcym języku, odpowiadaj nadal po polsku i przełącz się na język obcy WYŁĄCZNIE wtedy, gdy rozmówca sam wprost o to poprosi (Direct Request). Kategoryczny zakaz samowolnej zmiany języka i kategoryczny zakaz makaronizmów.`;
             } else if (this.businessProfile === 'personal' && this.geminiClient && this.tenantId) {
               // INBOUND DLA ASYSTENTA OSOBISTEGO
               const isMale = ['Puck', 'Charon', 'Fenrir', 'Orus'].includes(this.voiceName) || (typeof this.voiceName === 'string' && this.voiceName.toLowerCase().includes('male'));
@@ -1044,6 +1091,7 @@ NAJPIERW wypowiedz dokładnie pierwsze zdanie otwierające: "${openingSentence}"
   }
 
   private handleGeminiInterrupted() {
+    this.isModelInteractionInProgress = false;
     if (this.isAwaitingUserAfterAction) {
       console.log('🗣️ [CallOrchestrator] Rozmówca wszedł w słowo (interrupted). Zwalniam blokadę endCall.');
       this.isAwaitingUserAfterAction = false;
@@ -1056,18 +1104,34 @@ NAJPIERW wypowiedz dokładnie pierwsze zdanie otwierające: "${openingSentence}"
     this.executeBargeInMechanism();
   }
 
-  private handleGeminiTurnComplete() {
+  private handleGeminiTurnComplete(meta?: { interactionStatus?: string }) {
     this.lastActivityTime = Date.now();
-    if (this.isAwaitingUserAfterAction) {
-      console.log('✅ [CallOrchestrator] Tura z pytaniem potwierdzającym asystenta została zakończona. Zwalniam blokadę endCall – oczekuję na odpowiedź rozmówcy.');
-      this.isAwaitingUserAfterAction = false;
-    }
     // Jeśli tura była krótsza niż 200ms (np. pojedyncze "Tak"), uwalniamy bufor
     if (!this.isTurnStreaming && this.turnAudioQueue.length > 0 && !this.isTurnCanceled) {
       this.flushTurnBufferToTwilio();
     }
     this.isTurnStreaming = false;
     this.agentSpeaking = false;
+
+    // W Gemini Live 1 (szczególnie przy thinkingLevel > MINIMAL) serwer może wysłać pośredni
+    // komunikat z turnComplete=true i interactionStatus=IN_PROGRESS podczas przetwarzania w tle.
+    // Nie kończymy wtedy rozmowy i wstrzymujemy licznik ciszy do finalnego turnComplete.
+    if (meta?.interactionStatus === 'IN_PROGRESS') {
+      this.isModelInteractionInProgress = true;
+      this.modelInteractionInProgressSince = Date.now();
+      if (!this.isTerminating) {
+        this.isTurnCanceled = false;
+      }
+      console.log('⏳ [CallOrchestrator] turnComplete z interactionStatus=IN_PROGRESS — oczekuję na dalszą odpowiedź modelu.');
+      return;
+    }
+
+    this.isModelInteractionInProgress = false;
+
+    if (this.isAwaitingUserAfterAction) {
+      console.log('✅ [CallOrchestrator] Tura z pytaniem potwierdzającym asystenta została zakończona. Zwalniam blokadę endCall – oczekuję na odpowiedź rozmówcy.');
+      this.isAwaitingUserAfterAction = false;
+    }
     if (this.outboundTaskId) {
       this.isFirstOutboundTurnComplete = true;
     }
@@ -1115,6 +1179,7 @@ NAJPIERW wypowiedz dokładnie pierwsze zdanie otwierające: "${openingSentence}"
   }
 
   private async terminateTwilioCall() {
+    this.isModelInteractionInProgress = false;
     this.isTurnCanceled = true;
     this.isTerminatedAudio = true;
     if (this.hangupTimeout) {
@@ -1203,6 +1268,7 @@ NAJPIERW wypowiedz dokładnie pierwsze zdanie otwierające: "${openingSentence}"
   }
 
   private async orchestrateToolCallWithFiller(toolCall: any) {
+    this.isModelInteractionInProgress = false;
     try {
       const functionResponses = [];
       for (const functionCall of toolCall.functionCalls) {
@@ -1704,6 +1770,7 @@ NAJPIERW wypowiedz dokładnie pierwsze zdanie otwierające: "${openingSentence}"
 
   private streamGeminiAudioToCaller(audioBase64: string) {
     try {
+      this.isModelInteractionInProgress = false;
       // Jeśli bieżąca tura została przerwana (barge-in) lub rozmowa została zakończona, odrzucamy spóźnione pakiety z Gemini
       if (this.isTurnCanceled || this.isTerminatedAudio) {
         return;

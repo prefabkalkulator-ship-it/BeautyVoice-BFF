@@ -2,15 +2,33 @@ import { WebSocket } from 'ws';
 import { getSystemPrompt } from '../../prompts/systemPrompt';
 import { BookingService } from '../BookingService';
 import { prisma } from '../../prisma';
-import { AI_MODELS } from '../../config/aiModels';
+import { AI_MODELS, GeminiLiveApiVersion, GeminiThinkingLevel } from '../../config/aiModels';
+
+export interface GeminiUsageSummary {
+  turnsWithUsage: number;
+  sumPromptTokens: number;
+  sumCachedTokens: number;
+  sumResponseTokens: number;
+  sumThoughtsTokens: number;
+  lastPromptTokens: number;
+  lastCachedTokens: number;
+  lastTotalTokens: number;
+  resumptionsCount: number;
+}
 
 export interface GeminiClientCallbacks {
   onAudioReceived: (audioBase64: string) => void;
   onToolCall: (toolCall: any) => void;
   onInterrupted?: () => void;
-  onTurnComplete?: () => void;
+  onTurnComplete?: (meta?: { interactionStatus?: string }) => void;
   onVoiceActivity?: () => void;
   onClose?: (code: number, reason: string) => void;
+  onUsageMetadata?: (usage: any) => void;
+  voiceModel?: string;
+  apiVersion?: GeminiLiveApiVersion;
+  thinkingLevel?: GeminiThinkingLevel;
+  enableSessionResumption?: boolean;
+  enableContextCompression?: boolean;
   voiceName: string;
   businessProfile: string;
   bookingMode: string;
@@ -58,121 +76,245 @@ export class GeminiClient {
   private pendingGreetingObj: any = null;
   private intentionalClose: boolean = false;
 
+  private readonly model: string;
+  private readonly apiVersion: GeminiLiveApiVersion;
+  private readonly thinkingLevel?: GeminiThinkingLevel;
+  private readonly enableSessionResumption: boolean;
+  private readonly enableContextCompression: boolean;
+
+  private cachedSystemPromptText: string | null = null;
+  private resumptionHandle: string | null = null;
+  private isReconnecting: boolean = false;
+  private reconnectAttempts: number = 0;
+  private reconnectTimeout: NodeJS.Timeout | null = null;
+  private readonly MAX_RECONNECT_ATTEMPTS: number = 3;
+  private hasSetupComplete: boolean = false;
+
+  private usageSummary: GeminiUsageSummary = {
+    turnsWithUsage: 0,
+    sumPromptTokens: 0,
+    sumCachedTokens: 0,
+    sumResponseTokens: 0,
+    sumThoughtsTokens: 0,
+    lastPromptTokens: 0,
+    lastCachedTokens: 0,
+    lastTotalTokens: 0,
+    resumptionsCount: 0
+  };
+
   constructor(callbacks: GeminiClientCallbacks) {
     this.callbacks = callbacks;
+    this.model = callbacks.voiceModel || AI_MODELS.VOICE_LIVE;
+    this.apiVersion = callbacks.apiVersion || 'v1alpha';
+    this.thinkingLevel = callbacks.thinkingLevel;
+    this.enableSessionResumption = Boolean(callbacks.enableSessionResumption);
+    this.enableContextCompression = Boolean(callbacks.enableContextCompression);
   }
 
-  connect() {
+  getUsageSummary(): GeminiUsageSummary {
+    return { ...this.usageSummary };
+  }
+
+  getModelInfo(): { model: string; apiVersion: GeminiLiveApiVersion; thinkingLevel?: GeminiThinkingLevel } {
+    return { model: this.model, apiVersion: this.apiVersion, thinkingLevel: this.thinkingLevel };
+  }
+
+  connect(isResume: boolean = false) {
     this.intentionalClose = false;
+    if (this.reconnectTimeout) {
+      clearTimeout(this.reconnectTimeout);
+      this.reconnectTimeout = null;
+    }
+
     const apiKey = process.env.GEMINI_API_KEY;
     if (!apiKey) {
       console.error('[Gemini] Brak klucza GEMINI_API_KEY.');
       return;
     }
 
-    const url = `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContent?key=${apiKey}`;
-    this.ws = new WebSocket(url);
+    const url = `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.${this.apiVersion}.GenerativeService.BidiGenerateContent?key=${encodeURIComponent(apiKey)}`;
+    const currentWs = new WebSocket(url);
+    this.ws = currentWs;
+    this.hasSetupComplete = false;
 
-    this.ws.on('open', () => {
-      console.log('🔗 [Gemini] Nawiązano połączenie WebSocket');
-      this.sendSetup();
+    currentWs.on('open', () => {
+      if (this.ws !== currentWs) return;
+      this.isReconnecting = false;
+      console.log(`🔗 [Gemini] Nawiązano połączenie WebSocket (${this.apiVersion}, model: ${this.model}${isResume ? ', RESUME' : ''})`);
+      this.sendSetup(isResume);
     });
 
-    this.ws.on('message', (data: Buffer | string) => this.handleMessage(data));
-    this.ws.on('close', (code, reason) => {
+    currentWs.on('message', (data: Buffer | string) => {
+      if (this.ws !== currentWs) return;
+      this.handleMessage(data);
+    });
+
+    currentWs.on('close', (code, reason) => {
+      if (this.ws !== currentWs) return;
       const reasonStr = reason.toString();
-      console.log(`🔌 [Gemini] Zamknięto połączenie. Kod: ${code}, Powód: ${reasonStr}`);
+      console.log(`🔌 [Gemini] Zamknięto połączenie (${this.model}, ${this.apiVersion}). Kod: ${code}, Powód: ${reasonStr}`);
+
+      // Automatyczne wznowienie sesji (np. po rotacji WebSocketu ~10 min lub chwilowym zerwaniu sieci).
+      // Celowo NIE wznawiamy przy błędach konfiguracji (1007/1008) ani wyczerpanym limicie quota (1011 quota).
+      const canResume =
+        !this.intentionalClose &&
+        this.enableSessionResumption &&
+        Boolean(this.resumptionHandle) &&
+        this.reconnectAttempts < this.MAX_RECONNECT_ATTEMPTS &&
+        code !== 1007 &&
+        code !== 1008 &&
+        !/quota/i.test(reasonStr);
+
+      if (canResume) {
+        this.isReconnecting = true;
+        this.reconnectAttempts++;
+        this.usageSummary.resumptionsCount++;
+        console.log(`🔄 [Gemini] Wznawiam sesję przez sessionResumption (próba ${this.reconnectAttempts}/${this.MAX_RECONNECT_ATTEMPTS})...`);
+        this.reconnectTimeout = setTimeout(() => {
+          this.reconnectTimeout = null;
+          if (!this.intentionalClose) {
+            this.connect(true);
+          }
+        }, 200);
+        return;
+      }
+
       if (!this.intentionalClose) {
         this.callbacks.onClose?.(code, reasonStr);
       }
     });
-    this.ws.on('error', (err) => console.error('[Gemini] Błąd WS:', err));
+
+    currentWs.on('error', (err) => {
+      if (this.ws !== currentWs) return;
+      console.error(`[Gemini] Błąd WS (${this.model}, ${this.apiVersion}):`, err.message || err);
+    });
   }
 
-  private sendSetup() {
+  private flushPendingGreeting() {
+    if (!this.pendingGreetingObj || this.ws?.readyState !== WebSocket.OPEN) return;
+    console.log("[Gemini] Wysyłanie zbuforowanego powitania początkowego po nawiązaniu sesji.");
+    this.send(this.pendingGreetingObj);
+    this.pendingGreetingObj = null;
+  }
+
+  private sendSetup(isResume: boolean = false) {
     const aiVoice = this.callbacks.voiceName;
     const businessProfile = this.callbacks.businessProfile;
     const bookingMode = this.callbacks.bookingMode;
     const callerRole = this.callbacks.callerRole || 'GUEST';
 
-    const setupMessage = {
-      setup: {
-        model: AI_MODELS.VOICE_LIVE,
-        systemInstruction: {
-          parts: [{ text: getSystemPrompt({
-              tenantName: this.callbacks.tenantName || "BeautyVoice",
-              businessProfile: businessProfile,
-              voiceName: aiVoice,
-              bookingMode: bookingMode,
-              botNameArg: (this.callbacks.botName !== undefined && this.callbacks.botName !== null) ? this.callbacks.botName : "Ewa",
-              toneOfVoiceArg: this.callbacks.toneOfVoice || "profesjonalny",
-              contextHistory: this.callbacks.contextHistory || "",
-              isTextChat: false,
-              callerRole: callerRole,
-              vipName: this.callbacks.vipName,
-              vipCategory: this.callbacks.vipCategory,
-              vipNotes: this.callbacks.vipNotes,
-              profession: this.callbacks.profession,
-              bioSummary: this.callbacks.bioSummary,
-              bufferMinutes: this.callbacks.bufferMinutes,
-              ownerName: this.callbacks.ownerName,
-              ownerGender: this.callbacks.ownerGender,
-              companyName: this.callbacks.companyName,
-              businessCategory: this.callbacks.businessCategory,
-              assistantRole: this.callbacks.assistantRole,
-              formalityLevel: this.callbacks.formalityLevel,
-              personalSchedule: this.callbacks.personalSchedule,
-              callerPhone: this.callbacks.callerPhone,
-              proactiveMode: this.callbacks.proactiveMode,
-              isReturningCaller: this.callbacks.isReturningCaller,
-              returningCallerName: this.callbacks.returningCallerName,
-              returningCallerGender: this.callbacks.returningCallerGender,
-              ownerRequirePin: this.callbacks.ownerRequirePin,
-              isOwnerPinVerified: this.callbacks.isOwnerPinVerified,
-              confidentialTopics: this.callbacks.confidentialTopics,
-              bookingExternalUrl: this.callbacks.bookingExternalUrl,
-              serviceAreaDescription: this.callbacks.serviceAreaDescription,
-              qualificationPrompt: this.callbacks.qualificationPrompt,
-              leadQuestion1: this.callbacks.leadQuestion1,
-              leadQuestion2: this.callbacks.leadQuestion2,
-              leadQuestion3: this.callbacks.leadQuestion3,
-              isPersonalExpert: this.callbacks.isPersonalExpert,
-              shouldSaveTranscript: this.callbacks.shouldSaveTranscript
-            }) }]
-        },
-        tools: [{
-          functionDeclarations: BookingService.getToolDefinitions(bookingMode, true, callerRole, businessProfile, this.callbacks.personalSchedule)
-        }],
-        generationConfig: {
-          responseModalities: ["AUDIO"],
-          speechConfig: {
-            languageCode: "pl-PL",
-            voiceConfig: { 
-              prebuiltVoiceConfig: { 
-                voiceName: aiVoice 
-              } 
-            }
-          }
-        },
-        realtimeInputConfig: {
-          automaticActivityDetection: {
-            disabled: false,
-            startOfSpeechSensitivity: "START_SENSITIVITY_HIGH",
-            endOfSpeechSensitivity: "END_SENSITIVITY_LOW",
-            prefixPaddingMs: 300,
-            silenceDurationMs: 900
+    if (this.cachedSystemPromptText === null) {
+      this.cachedSystemPromptText = getSystemPrompt({
+        tenantName: this.callbacks.tenantName || "BeautyVoice",
+        businessProfile: businessProfile,
+        voiceName: aiVoice,
+        bookingMode: bookingMode,
+        botNameArg: (this.callbacks.botName !== undefined && this.callbacks.botName !== null) ? this.callbacks.botName : "Ewa",
+        toneOfVoiceArg: this.callbacks.toneOfVoice || "profesjonalny",
+        contextHistory: this.callbacks.contextHistory || "",
+        isTextChat: false,
+        callerRole: callerRole,
+        vipName: this.callbacks.vipName,
+        vipCategory: this.callbacks.vipCategory,
+        vipNotes: this.callbacks.vipNotes,
+        profession: this.callbacks.profession,
+        bioSummary: this.callbacks.bioSummary,
+        bufferMinutes: this.callbacks.bufferMinutes,
+        ownerName: this.callbacks.ownerName,
+        ownerGender: this.callbacks.ownerGender,
+        companyName: this.callbacks.companyName,
+        businessCategory: this.callbacks.businessCategory,
+        assistantRole: this.callbacks.assistantRole,
+        formalityLevel: this.callbacks.formalityLevel,
+        personalSchedule: this.callbacks.personalSchedule,
+        callerPhone: this.callbacks.callerPhone,
+        proactiveMode: this.callbacks.proactiveMode,
+        isReturningCaller: this.callbacks.isReturningCaller,
+        returningCallerName: this.callbacks.returningCallerName,
+        returningCallerGender: this.callbacks.returningCallerGender,
+        ownerRequirePin: this.callbacks.ownerRequirePin,
+        isOwnerPinVerified: this.callbacks.isOwnerPinVerified,
+        confidentialTopics: this.callbacks.confidentialTopics,
+        bookingExternalUrl: this.callbacks.bookingExternalUrl,
+        serviceAreaDescription: this.callbacks.serviceAreaDescription,
+        qualificationPrompt: this.callbacks.qualificationPrompt,
+        leadQuestion1: this.callbacks.leadQuestion1,
+        leadQuestion2: this.callbacks.leadQuestion2,
+        leadQuestion3: this.callbacks.leadQuestion3,
+        isPersonalExpert: this.callbacks.isPersonalExpert,
+        shouldSaveTranscript: this.callbacks.shouldSaveTranscript
+      });
+    }
+
+    const generationConfig: Record<string, any> = {
+      responseModalities: ["AUDIO"],
+      speechConfig: {
+        languageCode: "pl-PL",
+        voiceConfig: {
+          prebuiltVoiceConfig: {
+            voiceName: aiVoice
           }
         }
       }
     };
 
-    console.log("[Gemini] Wysyłanie setupMessage dla:", aiVoice, "Model:", AI_MODELS.VOICE_LIVE);
+    if (this.thinkingLevel) {
+      generationConfig.thinkingConfig = {
+        thinkingLevel: this.thinkingLevel
+      };
+    }
+
+    const setupPayload: Record<string, any> = {
+      model: this.model,
+      systemInstruction: {
+        parts: [{ text: this.cachedSystemPromptText }]
+      },
+      tools: [{
+        functionDeclarations: BookingService.getToolDefinitions(bookingMode, true, callerRole, businessProfile, this.callbacks.personalSchedule)
+      }],
+      generationConfig,
+      realtimeInputConfig: {
+        automaticActivityDetection: {
+          disabled: false,
+          startOfSpeechSensitivity: "START_SENSITIVITY_HIGH",
+          endOfSpeechSensitivity: "END_SENSITIVITY_LOW",
+          prefixPaddingMs: 300,
+          silenceDurationMs: 900
+        }
+      }
+    };
+
+    if (this.enableSessionResumption) {
+      setupPayload.sessionResumption = (isResume && this.resumptionHandle)
+        ? { handle: this.resumptionHandle }
+        : {};
+    }
+
+    if (this.enableContextCompression) {
+      // Okno 128K: nie kompresujemy standardowych krótkich rozmów (1-8 min),
+      // dzięki czemu Implicit Context Caching zostaje nietknięty, a długie rozmowy (10-15 min)
+      // są bezpiecznie przycinane do 24K tokenów (systemInstruction pozostaje zachowany).
+      setupPayload.contextWindowCompression = {
+        triggerTokens: "48000",
+        slidingWindow: {
+          targetTokens: "24000"
+        }
+      };
+    }
+
+    const setupMessage = { setup: setupPayload };
+
+    console.log(
+      `[Gemini] Wysyłanie setupMessage dla: ${aiVoice}, Model: ${this.model}, API: ${this.apiVersion}` +
+      (this.thinkingLevel ? `, thinking: ${this.thinkingLevel}` : '') +
+      (isResume ? ' [RESUME]' : '')
+    );
     this.ws?.send(JSON.stringify(setupMessage));
 
-    if (this.pendingGreetingObj) {
-      console.log("[Gemini] Wysyłanie zbuforowanego powitania początkowego po nawiązaniu sesji.");
-      this.send(this.pendingGreetingObj);
-      this.pendingGreetingObj = null;
+    // Na v1alpha (gemini-3.8-live) zachowujemy dotychczasowe natychmiastowe wysłanie powitania.
+    // Na v1beta (gemini-live-1) czekamy na setupComplete, aby serwer nie pominął wiadomości.
+    if (!isResume && this.apiVersion === 'v1alpha') {
+      this.flushPendingGreeting();
     }
   }
 
@@ -180,12 +322,91 @@ export class GeminiClient {
     try {
       const dataStr = rawData.toString();
       const response = JSON.parse(dataStr);
-      
-      if (!response.serverContent?.modelTurn?.parts?.[0]?.inlineData) {
-         console.log('[Gemini] Otrzymano zdarzenie:', Object.keys(response));
+
+      if (response.setupComplete) {
+        this.hasSetupComplete = true;
+        this.reconnectAttempts = 0;
+        console.log(
+          `✅ [Gemini] setupComplete (${this.model}, ${this.apiVersion}` +
+          `${response.setupComplete.sessionId ? `, sessionId: ${response.setupComplete.sessionId}` : ''})`
+        );
+        this.flushPendingGreeting();
       }
 
-      if (response.error || dataStr.includes('"error"')) {
+      if (response.sessionResumptionUpdate) {
+        const upd = response.sessionResumptionUpdate;
+        if (upd.resumable && upd.newHandle) {
+          this.resumptionHandle = upd.newHandle;
+        } else if (upd.resumable === false) {
+          this.resumptionHandle = null;
+        }
+      }
+
+      if (response.usageMetadata) {
+        const u = response.usageMetadata;
+        const promptTokens = Number(u.promptTokenCount || 0);
+        const cachedTokens = Number(u.cachedContentTokenCount || 0);
+        const responseTokens = Number(u.responseTokenCount || u.candidatesTokenCount || 0);
+        const thoughtsTokens = Number(u.thoughtsTokenCount || 0);
+        const totalTokens = Number(u.totalTokenCount || (promptTokens + responseTokens + thoughtsTokens));
+        const cachePct = promptTokens > 0 ? Math.round((cachedTokens / promptTokens) * 100) : 0;
+
+        this.usageSummary.turnsWithUsage++;
+        this.usageSummary.sumPromptTokens += promptTokens;
+        this.usageSummary.sumCachedTokens += cachedTokens;
+        this.usageSummary.sumResponseTokens += responseTokens;
+        this.usageSummary.sumThoughtsTokens += thoughtsTokens;
+        this.usageSummary.lastPromptTokens = promptTokens;
+        this.usageSummary.lastCachedTokens = cachedTokens;
+        this.usageSummary.lastTotalTokens = totalTokens;
+
+        const promptDetails = Array.isArray(u.promptTokensDetails)
+          ? u.promptTokensDetails.map((d: any) => `${d.modality}:${d.tokenCount}`).join(',')
+          : '';
+        const responseDetails = Array.isArray(u.responseTokensDetails)
+          ? u.responseTokensDetails.map((d: any) => `${d.modality}:${d.tokenCount}`).join(',')
+          : '';
+
+        console.log(
+          `📊 [Gemini Usage] model=${this.model} evt=${this.usageSummary.turnsWithUsage} ` +
+          `prompt=${promptTokens} cached=${cachedTokens} (${cachePct}%) ` +
+          `resp=${responseTokens} thoughts=${thoughtsTokens} total=${totalTokens}` +
+          (promptDetails ? ` in[${promptDetails}]` : '') +
+          (responseDetails ? ` out[${responseDetails}]` : '')
+        );
+        this.callbacks.onUsageMetadata?.(u);
+      }
+
+      if (response.goAway) {
+        console.warn(`⏳ [Gemini] Otrzymano goAway (timeLeft: ${response.goAway.timeLeft || 'unknown'}).`);
+        if (
+          !this.intentionalClose &&
+          this.enableSessionResumption &&
+          this.resumptionHandle &&
+          !this.isReconnecting &&
+          this.reconnectAttempts < this.MAX_RECONNECT_ATTEMPTS
+        ) {
+          console.log('🔄 [Gemini] Proaktywne wznowienie sesji po goAway...');
+          this.isReconnecting = true;
+          this.reconnectAttempts++;
+          this.usageSummary.resumptionsCount++;
+          const oldWs = this.ws;
+          this.ws = null;
+          try { oldWs?.close(1000, 'Proactive session resumption'); } catch {}
+          this.connect(true);
+          return;
+        }
+      }
+
+      const isAudioChunk = Boolean(response.serverContent?.modelTurn?.parts?.some((p: any) => p?.inlineData));
+      const isOnlyTelemetryOrResumption = Object.keys(response).every(
+        k => k === 'usageMetadata' || k === 'sessionResumptionUpdate' || k === 'setupComplete'
+      );
+      if (!isAudioChunk && !isOnlyTelemetryOrResumption) {
+        console.log('[Gemini] Otrzymano zdarzenie:', Object.keys(response));
+      }
+
+      if (response.error) {
         console.error('⚠️ [Gemini] Błąd zwrócony przez API:', dataStr);
       }
 
@@ -199,16 +420,17 @@ export class GeminiClient {
       }
 
       if (response.serverContent?.modelTurn) {
-        const parts = response.serverContent.modelTurn.parts;
+        const parts = response.serverContent.modelTurn.parts || [];
         for (const part of parts) {
-          if (part.inlineData?.data) {
+          if (!part.thought && part.inlineData?.data) {
             this.callbacks.onAudioReceived(part.inlineData.data);
           }
         }
       }
 
       if (response.serverContent?.turnComplete) {
-        this.callbacks.onTurnComplete?.();
+        const interactionStatus = response.serverContent?.interactionStatus;
+        this.callbacks.onTurnComplete?.({ interactionStatus });
       }
 
       if (response.toolCall) {
@@ -248,10 +470,14 @@ export class GeminiClient {
       }
     };
 
-    if (this.ws?.readyState === WebSocket.OPEN) {
+    const readyForGreeting = this.apiVersion === 'v1beta'
+      ? (this.ws?.readyState === WebSocket.OPEN && this.hasSetupComplete)
+      : (this.ws?.readyState === WebSocket.OPEN);
+
+    if (readyForGreeting) {
       this.send(greetingObj);
     } else {
-      console.log("[Gemini] WebSocket jeszcze nie jest gotowy, buforuję powitanie początkowe.");
+      console.log("[Gemini] Sesja jeszcze nie jest gotowa na powitanie, buforuję powitanie początkowe.");
       this.pendingGreetingObj = greetingObj;
     }
   }
@@ -292,6 +518,11 @@ export class GeminiClient {
 
   close() {
     this.intentionalClose = true;
+    this.isReconnecting = false;
+    if (this.reconnectTimeout) {
+      clearTimeout(this.reconnectTimeout);
+      this.reconnectTimeout = null;
+    }
     this.ws?.close();
   }
 }
