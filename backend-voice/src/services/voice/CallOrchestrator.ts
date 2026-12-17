@@ -12,7 +12,8 @@ import {
   ensurePolishSummary,
   shouldRecordTranscriptForTenant,
   isPiiRedactionEnabledForTenant,
-  generateCallTranscriptFromMulaw
+  generateCallTranscriptFromMulaw,
+  sanitizeTranscriptPII
 } from '../LanguageSafetyService';
 import { getPolishGenitive, detectPolishGender, normalizePolishNameToNominative, getPolishVocative } from '../../prompts/systemPrompt';
 import { PersonalAssistantWorker } from '../../jobs/PersonalAssistantWorker';
@@ -395,6 +396,10 @@ export class CallOrchestrator {
               const min = Math.ceil(durationSeconds / 60);
               resolvedSummary = `[ℹ️ Rozmowa informacyjna] Połączenie z dzwoniącym (${min} min). Asystent udzielił informacji o ofercie i zasadach współpracy.`;
             }
+          }
+
+          if (resolvedSummary) {
+            resolvedSummary = sanitizeTranscriptPII(resolvedSummary, this.piiRedactionEnabled, this.secretPins);
           }
 
           const isAbandoned = durationSeconds < 15 && this.callActionJournal.length === 0 && this.bookedAppointments.length === 0;
@@ -804,11 +809,16 @@ export class CallOrchestrator {
       onToolCall: (toolCall) => this.orchestrateToolCallWithFiller(toolCall),
       onInterrupted: () => this.handleGeminiInterrupted(),
       onTurnComplete: (meta) => this.handleGeminiTurnComplete(meta),
+      onOutputTranscript: (text) => {
+        const safeText = sanitizeTranscriptPII(text, true, this.secretPins);
+        console.log(`🗣️ [Canary AI Transcript] ${safeText}`);
+      },
       voiceModel: voiceConfig.model,
       apiVersion: voiceConfig.apiVersion,
       thinkingLevel: voiceConfig.thinkingLevel,
       enableSessionResumption: voiceConfig.enableSessionResumption,
       enableContextCompression: voiceConfig.enableContextCompression,
+      enableOutputTranscription: voiceConfig.isCanary,
       onVoiceActivity: () => {
         this.lastActivityTime = Date.now();
         this.silencePromptSent = false;
@@ -1166,8 +1176,11 @@ NAJPIERW wypowiedz dokładnie pierwsze zdanie otwierające: "${openingSentence}"
       const totalFarewellMs = this.farewellAudioDurationMs || this.currentTurnAudioDurationMs;
       const elapsedPlaybackMs = this.turnStartTime ? (Date.now() - this.turnStartTime) : (this.farewellStartTime ? (Date.now() - this.farewellStartTime) : 0);
       const remainingAudioMs = Math.max(0, totalFarewellMs - elapsedPlaybackMs);
-      // Dajemy Twilio pełen czas na dokończenie zbuforowanego dźwięku + 800ms naturalnej pauzy po pożegnaniu przed rozłączeniem
-      const finalHangupDelayMs = Math.min(Math.max(remainingAudioMs + 800, 1500), 10000);
+      // Dajemy Twilio pełen czas na dokończenie zbuforowanego dźwięku + naturalną pauzę po pożegnaniu przed rozłączeniem
+      const isV1Beta = this.geminiClient?.getModelInfo().apiVersion === 'v1beta';
+      const minHangupMs = isV1Beta ? 2500 : 1500;
+      const padMs = isV1Beta ? 1200 : 800;
+      const finalHangupDelayMs = Math.min(Math.max(remainingAudioMs + padMs, minHangupMs), 10000);
       console.log(`⏱️ [EndCall] Wygenerowano ${Math.round(totalFarewellMs)}ms mowy pożegnalnej. Pozostało ~${Math.round(remainingAudioMs)}ms w buforze Twilio. Odłożenie słuchawki za ${Math.round(finalHangupDelayMs)}ms.`);
 
       this.hangupTimeout = setTimeout(async () => {
@@ -1272,7 +1285,11 @@ NAJPIERW wypowiedz dokładnie pierwsze zdanie otwierające: "${openingSentence}"
     try {
       const functionResponses = [];
       for (const functionCall of toolCall.functionCalls) {
-        const actionResult = await this.executeBusinessAction(functionCall);
+        const actionResult: any = await this.executeBusinessAction(functionCall);
+        if (actionResult && actionResult.__skipToolResponse === true) {
+          console.log(`🔇 [ToolCall] Pomijam wysłanie toolResponse dla ${functionCall.name} (pożegnanie zostało już wygenerowane).`);
+          continue;
+        }
         functionResponses.push({
           id: functionCall.id,
           name: functionCall.name,
@@ -1280,14 +1297,21 @@ NAJPIERW wypowiedz dokładnie pierwsze zdanie otwierające: "${openingSentence}"
         });
       }
 
-      this.geminiClient.sendToolResponse(functionResponses);
+      if (functionResponses.length > 0) {
+        this.geminiClient.sendToolResponse(functionResponses);
+      }
     } catch (err: any) {
       console.error('[ToolCall] Błąd wykonania narzędzia:', err);
     }
   }
 
   private async executeBusinessAction(functionCall: any) {
-    console.log(`[Backend] Wykonuję operację biznesową: ${functionCall.name} z argumentami:`, JSON.stringify(functionCall.args));
+    const safeArgsForLog = (functionCall?.args && (functionCall.name === 'verify_owner_pin' || functionCall.name === 'verify_confidential_pin'))
+      ? { ...functionCall.args, pin: '[PIN UKRYTY]' }
+      : (functionCall?.args && functionCall.name === 'endCall' && typeof functionCall.args.callSummary === 'string')
+        ? { ...functionCall.args, callSummary: sanitizeTranscriptPII(functionCall.args.callSummary, this.piiRedactionEnabled, this.secretPins) }
+        : functionCall?.args;
+    console.log(`[Backend] Wykonuję operację biznesową: ${functionCall.name} z argumentami:`, JSON.stringify(safeArgsForLog));
     
     try {
       if (!this.tenantId) return { error: "Brak salonu w bazie danych." };
@@ -1354,6 +1378,9 @@ NAJPIERW wypowiedz dokładnie pierwsze zdanie otwierające: "${openingSentence}"
           if (result.success) {
             this.isConfidentialUnlocked = true;
             this.confidentialPinAttempts = 0;
+            if (args?.pin && !this.secretPins.includes(String(args.pin).trim())) {
+              this.secretPins.push(String(args.pin).trim());
+            }
             const topicDesc = args.topic ? ` (temat: ${args.topic})` : '';
             this.callActionJournal.push(`[🔒 Poufne] Rozmówca odblokował wiedzę poufną poprawnym kodem PIN${topicDesc}`);
             console.log(`🔓 [CallOrchestrator] Wiedza poufna odblokowana kodem PIN!`);
@@ -1671,6 +1698,7 @@ NAJPIERW wypowiedz dokładnie pierwsze zdanie otwierające: "${openingSentence}"
 
           this.isTerminating = true;
           const hasTurnAudio = this.currentTurnAudioDurationMs > 300;
+          const isV1BetaEndCall = this.geminiClient?.getModelInfo().apiVersion === 'v1beta';
 
           if (hasTurnAudio) {
             console.log(`📞 [EndCall] Gemini wygenerowało naturalne pożegnanie (${Math.round(this.currentTurnAudioDurationMs)}ms) w tej samej turze przed/w trakcie endCall.`);
@@ -1679,9 +1707,18 @@ NAJPIERW wypowiedz dokładnie pierwsze zdanie otwierające: "${openingSentence}"
             this.farewellAudioDurationMs = this.currentTurnAudioDurationMs;
             if (!this.turnStartTime) this.turnStartTime = Date.now() - 1000;
 
+            if (isV1BetaEndCall) {
+              // Na gemini-live-1 (v1beta) po BLOCKING endCall pożegnanie jest już wygenerowane —
+              // opróżniamy bufor i blokujemy ewentualne spóźnione/dodatkowe audio, aby wyeliminować wycieki po endCall.
+              this.flushTurnBufferToTwilio();
+              this.isTurnCanceled = true;
+            }
+
             const elapsedPlaybackMs = Date.now() - this.turnStartTime;
             const remainingAudioMs = Math.max(0, this.currentTurnAudioDurationMs - elapsedPlaybackMs);
-            const finalHangupDelayMs = Math.min(Math.max(remainingAudioMs + 800, 1500), 10000);
+            const minDelay = isV1BetaEndCall ? 2500 : 1500;
+            const padDelay = isV1BetaEndCall ? 1200 : 800;
+            const finalHangupDelayMs = Math.min(Math.max(remainingAudioMs + padDelay, minDelay), 10000);
             console.log(`⏱️ [EndCall] Odłożenie słuchawki zaplanowane za ${Math.round(finalHangupDelayMs)}ms (w buforze Twilio pozostało: ~${Math.round(remainingAudioMs)}ms).`);
 
             if (this.hangupTimeout) clearTimeout(this.hangupTimeout);
@@ -1704,11 +1741,18 @@ NAJPIERW wypowiedz dokładnie pierwsze zdanie otwierające: "${openingSentence}"
           }
 
           if (args?.callSummary) {
-            this.callSummaryFromAi = await ensurePolishSummary(args.callSummary);
+            const polishSummary = await ensurePolishSummary(args.callSummary);
+            this.callSummaryFromAi = sanitizeTranscriptPII(polishSummary, this.piiRedactionEnabled, this.secretPins);
             console.log(`📝 [CallOrchestrator] Odebrano podsumowanie od AI: "${this.callSummaryFromAi}"`);
           }
           if (args?.callerName) {
             this.callerNameFromAi = normalizePolishNameToNominative(args.callerName) || args.callerName;
+          }
+          if (isV1BetaEndCall) {
+            if (hasTurnAudio) {
+              return { __skipToolResponse: true, status: "ok", success: true };
+            }
+            return { status: "ok", goodbye_required: true };
           }
           return {
             status: "ok",

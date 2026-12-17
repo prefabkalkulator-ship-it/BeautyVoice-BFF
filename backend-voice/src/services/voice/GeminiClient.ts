@@ -24,11 +24,13 @@ export interface GeminiClientCallbacks {
   onVoiceActivity?: () => void;
   onClose?: (code: number, reason: string) => void;
   onUsageMetadata?: (usage: any) => void;
+  onOutputTranscript?: (text: string) => void;
   voiceModel?: string;
   apiVersion?: GeminiLiveApiVersion;
   thinkingLevel?: GeminiThinkingLevel;
   enableSessionResumption?: boolean;
   enableContextCompression?: boolean;
+  enableOutputTranscription?: boolean;
   voiceName: string;
   businessProfile: string;
   bookingMode: string;
@@ -81,6 +83,8 @@ export class GeminiClient {
   private readonly thinkingLevel?: GeminiThinkingLevel;
   private readonly enableSessionResumption: boolean;
   private readonly enableContextCompression: boolean;
+  private readonly enableOutputTranscription: boolean;
+  private currentOutputTranscript: string = '';
 
   private cachedSystemPromptText: string | null = null;
   private resumptionHandle: string | null = null;
@@ -109,6 +113,7 @@ export class GeminiClient {
     this.thinkingLevel = callbacks.thinkingLevel;
     this.enableSessionResumption = Boolean(callbacks.enableSessionResumption);
     this.enableContextCompression = Boolean(callbacks.enableContextCompression);
+    this.enableOutputTranscription = Boolean(callbacks.enableOutputTranscription);
   }
 
   getUsageSummary(): GeminiUsageSummary {
@@ -264,13 +269,31 @@ export class GeminiClient {
       };
     }
 
+    const rawDeclarations = BookingService.getToolDefinitions(
+      bookingMode,
+      true,
+      callerRole,
+      businessProfile,
+      this.callbacks.personalSchedule
+    );
+    // W gemini-live-1 (v1beta) domyślny tryb functionDeclarations zmienił się na NON_BLOCKING,
+    // przez co model mówi dalej i uruchamia drugą turę po zwrocie toolResponse (np. save_call_message / endCall).
+    // W trybie MINIMAL (lub bez thinkingLevel) wymuszamy jawnie BLOCKING dla deterministycznej telefonii.
+    // Przy thinkingLevel LOW/MEDIUM/HIGH API dopuszcza wyłącznie NON_BLOCKING.
+    const shouldForceBlockingTools =
+      this.apiVersion === 'v1beta' &&
+      (!this.thinkingLevel || this.thinkingLevel === 'MINIMAL');
+    const functionDeclarations = shouldForceBlockingTools
+      ? rawDeclarations.map((decl: any) => ({ ...decl, behavior: decl.behavior || 'BLOCKING' }))
+      : rawDeclarations;
+
     const setupPayload: Record<string, any> = {
       model: this.model,
       systemInstruction: {
         parts: [{ text: this.cachedSystemPromptText }]
       },
       tools: [{
-        functionDeclarations: BookingService.getToolDefinitions(bookingMode, true, callerRole, businessProfile, this.callbacks.personalSchedule)
+        functionDeclarations
       }],
       generationConfig,
       realtimeInputConfig: {
@@ -302,11 +325,17 @@ export class GeminiClient {
       };
     }
 
+    if (this.enableOutputTranscription) {
+      setupPayload.outputAudioTranscription = {};
+    }
+
     const setupMessage = { setup: setupPayload };
 
     console.log(
       `[Gemini] Wysyłanie setupMessage dla: ${aiVoice}, Model: ${this.model}, API: ${this.apiVersion}` +
       (this.thinkingLevel ? `, thinking: ${this.thinkingLevel}` : '') +
+      (shouldForceBlockingTools ? ', tools: BLOCKING' : '') +
+      (this.enableOutputTranscription ? ', outTranscript: on' : '') +
       (isResume ? ' [RESUME]' : '')
     );
     this.ws?.send(JSON.stringify(setupMessage));
@@ -398,9 +427,28 @@ export class GeminiClient {
         }
       }
 
+      if (response.toolCallCancellation) {
+        console.warn('⚠️ [Gemini] Otrzymano toolCallCancellation:', JSON.stringify(response.toolCallCancellation));
+      }
+
+      if (response.serverContent?.outputTranscription?.text) {
+        this.currentOutputTranscript += response.serverContent.outputTranscription.text;
+      }
+
       const isAudioChunk = Boolean(response.serverContent?.modelTurn?.parts?.some((p: any) => p?.inlineData));
+      const isThoughtOrTranscriptOnly = Boolean(
+        response.serverContent &&
+        !response.serverContent.interrupted &&
+        !response.serverContent.turnComplete &&
+        !response.serverContent.generationComplete &&
+        (
+          response.serverContent.outputTranscription ||
+          response.serverContent.inputTranscription ||
+          response.serverContent.modelTurn?.parts?.every((p: any) => p?.thought)
+        )
+      );
       const isOnlyTelemetryOrResumption = Object.keys(response).every(
-        k => k === 'usageMetadata' || k === 'sessionResumptionUpdate' || k === 'setupComplete'
+        k => k === 'usageMetadata' || k === 'sessionResumptionUpdate' || k === 'setupComplete' || (k === 'serverContent' && isThoughtOrTranscriptOnly)
       );
       if (!isAudioChunk && !isOnlyTelemetryOrResumption) {
         console.log('[Gemini] Otrzymano zdarzenie:', Object.keys(response));
@@ -411,6 +459,10 @@ export class GeminiClient {
       }
 
       if (response.serverContent?.interrupted) {
+        if (this.currentOutputTranscript.trim()) {
+          this.callbacks.onOutputTranscript?.(`${this.currentOutputTranscript.trim()} [INTERRUPTED]`);
+          this.currentOutputTranscript = '';
+        }
         console.log('⚡ [Gemini] Model zgłasza interrupted: true (Barge-in)!');
         this.callbacks.onInterrupted?.();
       }
@@ -429,11 +481,19 @@ export class GeminiClient {
       }
 
       if (response.serverContent?.turnComplete) {
+        if (this.currentOutputTranscript.trim()) {
+          this.callbacks.onOutputTranscript?.(this.currentOutputTranscript.trim());
+          this.currentOutputTranscript = '';
+        }
         const interactionStatus = response.serverContent?.interactionStatus;
         this.callbacks.onTurnComplete?.({ interactionStatus });
       }
 
       if (response.toolCall) {
+        if (this.currentOutputTranscript.trim()) {
+          this.callbacks.onOutputTranscript?.(this.currentOutputTranscript.trim());
+          this.currentOutputTranscript = '';
+        }
         this.callbacks.onToolCall(response.toolCall);
       }
     } catch (err) {
@@ -519,6 +579,10 @@ export class GeminiClient {
   close() {
     this.intentionalClose = true;
     this.isReconnecting = false;
+    if (this.currentOutputTranscript.trim()) {
+      this.callbacks.onOutputTranscript?.(this.currentOutputTranscript.trim());
+      this.currentOutputTranscript = '';
+    }
     if (this.reconnectTimeout) {
       clearTimeout(this.reconnectTimeout);
       this.reconnectTimeout = null;
