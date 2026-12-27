@@ -4,7 +4,7 @@
  */
 export const AI_MODELS = {
   // Model audio-to-audio czasu rzeczywistego (WebSockets BidiGenerateContent) dla połączeń telefonicznych
-  VOICE_LIVE: process.env.GEMINI_VOICE_MODEL || 'models/gemini-3.8-live',
+  VOICE_LIVE: process.env.GEMINI_VOICE_MODEL || 'models/gemini-live-1',
 
   // Model Flash do zadań tekstowych i multimodalnych (symulator czatu, ekstrakcja bazy wiedzy)
   TEXT_FLASH: process.env.GEMINI_TEXT_MODEL || 'gemini-3.8-flash',
@@ -30,7 +30,7 @@ const VALID_THINKING_LEVELS: readonly GeminiThinkingLevel[] = ['MINIMAL', 'LOW',
 
 function normalizeLiveModelId(raw: string): string {
   const trimmed = raw.trim();
-  if (!trimmed) return 'models/gemini-3.8-live';
+  if (!trimmed) return 'models/gemini-live-1';
   return trimmed.startsWith('models/') ? trimmed : `models/${trimmed}`;
 }
 
@@ -50,11 +50,12 @@ function parseThinkingLevel(raw?: unknown): GeminiThinkingLevel {
  * Wyznacza konfigurację modelu głosowego Gemini Live dla konkretnego połączenia (routing canary).
  *
  * Zmienne środowiskowe Cloud Run (puste = wyłączone, natychmiastowy rollback bez buildu):
- * - GEMINI_VOICE_MODEL: domyślny model produkcyjny (np. models/gemini-3.8-live)
+ * - GEMINI_VOICE_MODEL: domyślny model produkcyjny (np. models/gemini-live-1)
+ * - GEMINI_VOICE_THINKING_LEVEL: domyślny poziom rozumowania MINIMAL | LOW | MEDIUM | HIGH (domyślnie MINIMAL)
  * - GEMINI_VOICE_CANARY_MODEL: model testowy canary (domyślnie models/gemini-live-1)
  * - GEMINI_VOICE_CANARY_PHONES: lista numerów oddzielona przecinkami (np. +48459568507)
  * - GEMINI_VOICE_CANARY_TENANTS: lista ID tenantów oddzielona przecinkami
- * - GEMINI_VOICE_CANARY_THINKING_LEVEL: MINIMAL | LOW | MEDIUM | HIGH (domyślnie MINIMAL)
+ * - GEMINI_VOICE_CANARY_THINKING_LEVEL: legacy alias dla poziomu rozumowania canary (MINIMAL | LOW | MEDIUM | HIGH)
  *
  * Dla modeli spoza rodziny gemini-live-1 / gemini-4-live (np. gemini-3.8-live) zachowuje
  * w 100% dotychczasowy protokół v1alpha bez dodatkowych pól w setupMessage.
@@ -128,7 +129,7 @@ export function resolveVoiceModelConfig(params: {
   }
 
   const thinkingLevel = parseThinkingLevel(
-    schedule?.voiceThinkingLevelOverride ?? process.env.GEMINI_VOICE_CANARY_THINKING_LEVEL ?? 'MINIMAL'
+    schedule?.voiceThinkingLevelOverride ?? process.env.GEMINI_VOICE_THINKING_LEVEL ?? process.env.GEMINI_VOICE_CANARY_THINKING_LEVEL ?? 'MINIMAL'
   );
 
   return {
