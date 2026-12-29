@@ -33,7 +33,7 @@ messaging.onBackgroundMessage((payload) => {
   const notificationOptions = {
     body: body,
     icon: '/EVA_favicon_192.png',
-    badge: '/EVA_favicon_192.png',
+    badge: '/EVA_badge_96.png',
     tag: tag,
     renotify: true,
     data: {

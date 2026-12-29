@@ -31,6 +31,7 @@ export class PushService {
     
     const clickUrl = url || 'https://beautyvoice-bff.web.app/dashboard';
     const iconUrl = 'https://beautyvoice-bff.web.app/EVA_favicon_192.png';
+    const badgeUrl = 'https://beautyvoice-bff.web.app/EVA_badge_96.png';
     const notificationTag = tag || ('bv-alert-' + (phone ? phone.replace(/[^0-9]/g, '') : 'general'));
 
     // Pełny payload zgodny ze standardem WebPush / FCM:
@@ -84,7 +85,7 @@ export class PushService {
           title: String(title || 'BeautyVoice'),
           body: String(body || ''),
           icon: iconUrl,
-          badge: iconUrl,
+          badge: badgeUrl,
           tag: notificationTag,
           renotify: true,
           requireInteraction: true,
